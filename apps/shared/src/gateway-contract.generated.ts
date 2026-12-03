@@ -5661,6 +5661,15 @@ export interface CanonicalAttachedImageResult {
   message?: string | null
   mime: string
 }
+export interface CanonicalImageRenderParams {
+  path: string
+  cols: number
+  rows: number
+  graphics?: boolean
+  terminal?: 'kitty' | 'unicode'
+  session_id: string
+  profile?: string | null
+}
 export interface CanonicalRoomAttemptParams {
   profile?: string | null
   room_id: string
@@ -7326,6 +7335,7 @@ export interface CanonicalRpcMethods {
   'groups.peer.revoke': { params: CanonicalGroupsPeerRevokeParams; result: GroupsPeerRevokeResult }
   'groups.retry': { params: CanonicalRoomAttemptParams; result: GroupsRetryResult }
   'image.attach_bytes': { params: ImageAttachBytesParams; result: CanonicalAttachedImageResult }
+  'image.render': { params: CanonicalImageRenderParams; result: ImageRenderResult }
   /** The owning profile's Inbox: cron run sessions filed by deliver=inbox, newest first. */
   'inbox.list': { params: InboxListParams; result: InboxListResult }
   /** Mark one Inbox item read (or unread): the session's shared last_read_at watermark. */
@@ -7408,6 +7418,7 @@ export const CANONICAL_RPC_METHODS = [
   'groups.peer.revoke',
   'groups.retry',
   'image.attach_bytes',
+  'image.render',
   'inbox.list',
   'inbox.read',
   'kanban.run',

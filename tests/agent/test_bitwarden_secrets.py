@@ -97,15 +97,49 @@ def test_fetch_server_url_sets_env(monkeypatch, tmp_path):
     assert captured_env.get("BWS_SERVER_URL") == "https://vault.bitwarden.eu"
 
 
+def test_source_filters_source_keys_and_aliases_target_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("BWS_ACCESS_TOKEN", "0.t")
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    fake_binary = tmp_path / "bws"
+    fake_binary.write_text("")
+    payload = _fake_bws_payload(
+        [
+            {"key": "DANTE_TELEGRAM_BOT_TOKEN", "value": "dante-token"},
+            {"key": "WREN_TELEGRAM_BOT_TOKEN", "value": "wren-token"},
+        ]
+    )
+    monkeypatch.setattr(
+        bw, "run_cli",
+        lambda *_a, **_kw: mock.Mock(returncode=0, stdout=payload, stderr=""),
+    )
+    monkeypatch.setattr(bw, "find_bws", lambda **_kw: fake_binary)
+
+    result = bw.BitwardenSource().fetch({
+        "enabled": True,
+        "project_id": PROJECT_ID,
+        "aliases": {"DANTE_TELEGRAM_BOT_TOKEN": "TELEGRAM_BOT_TOKEN"},
+        "include_keys": ["DANTE_TELEGRAM_BOT_TOKEN"],
+        "auto_install": False,
+    }, tmp_path)
+
+    assert result.ok
+    assert result.secrets == {"TELEGRAM_BOT_TOKEN": "dante-token"}
+    assert result.skipped == ["WREN_TELEGRAM_BOT_TOKEN"]
+    assert "DANTE_TELEGRAM_BOT_TOKEN" not in os.environ
 
 
+def test_filter_rejects_invalid_alias_target():
+    filtered, skipped, warnings = bw._filter_and_alias_secrets(
+        {"VALID_SOURCE": "value"},
+        aliases={"VALID_SOURCE": "not-valid"},
+    )
 
-
-
-
-# ---------------------------------------------------------------------------
-# apply_bitwarden_secrets — the public entry point used by env_loader
-# ---------------------------------------------------------------------------
+    assert filtered == {}
+    assert skipped == []
+    assert warnings == [
+        "Skipping alias target 'not-valid' for 'VALID_SOURCE': "
+        "not a valid env-var name"
+    ]
 
 
 
@@ -141,17 +175,25 @@ def test_env_loader_calls_bsm_when_enabled(tmp_path, monkeypatch):
         "    cache_ttl_seconds: 0\n"
         "    override_existing: false\n"
         "    auto_install: false\n"
+        "    aliases:\n"
+        "      MY_BSM_KEY: RUNTIME_BSM_KEY\n"
+        "    include_keys:\n"
+        "      - MY_BSM_KEY\n"
     )
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("BWS_ACCESS_TOKEN", "0.t")
     monkeypatch.delenv("MY_BSM_KEY", raising=False)
+    monkeypatch.delenv("RUNTIME_BSM_KEY", raising=False)
 
     called = {"n": 0}
 
     def fake_fetch(**kwargs):
         called["n"] += 1
         assert kwargs["project_id"] == PROJECT_ID
-        return {"MY_BSM_KEY": "from-bsm"}, []
+        return {
+            "MY_BSM_KEY": "from-bsm",
+            "UNLISTED_BSM_KEY": "must-not-leak",
+        }, []
 
     monkeypatch.setattr(
         "agent.secret_sources.bitwarden.find_bws",
@@ -169,7 +211,9 @@ def test_env_loader_calls_bsm_when_enabled(tmp_path, monkeypatch):
     _apply_external_secret_sources(home)
 
     assert called["n"] == 1
-    assert os.environ.get("MY_BSM_KEY") == "from-bsm"
+    assert os.environ.get("RUNTIME_BSM_KEY") == "from-bsm"
+    assert "MY_BSM_KEY" not in os.environ
+    assert "UNLISTED_BSM_KEY" not in os.environ
 
 
 # ---------------------------------------------------------------------------

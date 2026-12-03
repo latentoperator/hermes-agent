@@ -112,6 +112,7 @@ def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
     walked per call, exactly as before.
     """
     from agent import skill_utils as _skill_utils
+
     platform = getattr(getattr(_skill_utils, "sys", None), "platform", "")
     memo = _ROOT_SIG_MEMO.get()
     sig: list = []
