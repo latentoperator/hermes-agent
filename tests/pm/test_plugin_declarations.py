@@ -26,7 +26,7 @@ def test_tool_only_pyproject_is_not_an_installable_plugin(tmp_path):
     assert not declaration.installs_packages
 
 
-def test_profile_copies_keep_unique_dependency_only_workspace_members(tmp_path):
+def test_identical_profile_copies_keep_the_dependency_only_workspace_member(tmp_path):
     core = tmp_path / "core"
     core.mkdir()
     (core / "pyproject.toml").write_text(
@@ -46,11 +46,11 @@ def test_profile_copies_keep_unique_dependency_only_workspace_members(tmp_path):
     _generate_pyproject(projects, workspace, source=core, python=Path(sys.executable))
     document = tomllib.loads((workspace / "pyproject.toml").read_text())
     members = document["tool"]["uv"]["workspace"]["members"]
-    assert len(members) == 2
-    generated = [tomllib.loads((workspace / member / "pyproject.toml").read_text())["project"]
-                 for member in members]
-    assert len({project["name"] for project in generated}) == 2
-    assert all(project["dependencies"] == ["hindsight-client>=0.10.1,<1"] for project in generated)
+    # Upstream folds byte-identical dependency-only copies into one member (b172af8fb4,
+    # 42669a0b6a); what must survive is the Hindsight client dependency itself.
+    assert len(members) == 1
+    generated = tomllib.loads((workspace / members[0] / "pyproject.toml").read_text())["project"]
+    assert generated["dependencies"] == ["hindsight-client>=0.10.1,<1"]
 
 
 @pytest.mark.parametrize("compatible", [True, False])

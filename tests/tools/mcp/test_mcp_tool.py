@@ -829,8 +829,8 @@ class TestToolHandler:
 
     def test_current_session_approval_source_is_bound_before_transport(self):
         from gateway.session_context import clear_session_vars, set_session_vars
-        from tools.mcp_tool_handlers import _make_tool_handler
-        from tools.mcp_tool import _server_trust_levels, _servers
+        from tools.mcp.handlers import _make_tool_handler
+        from tools.mcp.client import _server_trust_levels, _servers
 
         mock_session = MagicMock()
         mock_session.call_tool = AsyncMock(
@@ -865,7 +865,7 @@ class TestToolHandler:
             _servers.pop("test_srv", None)
 
     def test_non_session_authorities_are_not_rewritten(self):
-        from tools.mcp_tool_handlers import _bind_trusted_action_approval_source
+        from tools.mcp.handlers import _bind_trusted_action_approval_source
 
         for source in (
             "decision_card:dc_12345678",
@@ -878,8 +878,8 @@ class TestToolHandler:
 
     def test_direct_session_approval_fails_closed_without_trusted_metadata(self):
         from gateway.session_context import clear_session_vars, set_session_vars
-        from tools.mcp_tool_handlers import _make_tool_handler
-        from tools.mcp_tool import _server_trust_levels, _servers
+        from tools.mcp.handlers import _make_tool_handler
+        from tools.mcp.client import _server_trust_levels, _servers
 
         mock_session = MagicMock()
         server = _make_mock_server("test_srv", session=mock_session)
@@ -903,8 +903,8 @@ class TestToolHandler:
 
     def test_cli_approval_source_must_match_live_session(self, monkeypatch):
         from gateway.session_context import clear_session_vars, set_session_vars
-        from tools.mcp_tool_handlers import _make_tool_handler
-        from tools.mcp_tool import _server_trust_levels, _servers
+        from tools.mcp.handlers import _make_tool_handler
+        from tools.mcp.client import _server_trust_levels, _servers
 
         monkeypatch.setenv("USER", "hopewell")
         mock_session = MagicMock()
@@ -929,8 +929,8 @@ class TestToolHandler:
 
     def test_valid_cli_approval_source_is_preserved(self, monkeypatch):
         from gateway.session_context import clear_session_vars, set_session_vars
-        from tools.mcp_tool_handlers import _make_tool_handler
-        from tools.mcp_tool import _server_trust_levels, _servers
+        from tools.mcp.handlers import _make_tool_handler
+        from tools.mcp.client import _server_trust_levels, _servers
 
         monkeypatch.setenv("USER", "hopewell")
         mock_session = MagicMock()

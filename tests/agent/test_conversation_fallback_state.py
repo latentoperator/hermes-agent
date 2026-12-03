@@ -209,8 +209,8 @@ def test_bare_tool_marker_is_not_reused_as_final_response():
 def test_successful_reaction_only_turn_needs_no_text_reply():
     """A visible tapback is a complete reply, not a failed empty generation."""
     with (
-        patch("model_tools.get_tool_definitions", return_value=_tool_defs("react_to_message")),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=_tool_defs("react_to_message")),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         agent = AIAgent(
@@ -231,7 +231,7 @@ def test_successful_reaction_only_turn_needs_no_text_reply():
         _response(content="", finish_reason="stop"),
     ]
     with (
-        patch("model_tools.handle_function_call", return_value='{"success": true, "row_id": 1}'),
+        patch("tools.calls.handle_function_call", return_value='{"success": true, "row_id": 1}'),
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),

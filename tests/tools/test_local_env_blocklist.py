@@ -1636,7 +1636,7 @@ def test_deleted_memory_provider_keys_stay_out_of_children(monkeypatch, builder)
 
 def test_profile_terminal_path_includes_shared_bin(tmp_path, monkeypatch):
     import pm
-    from tools.environments.local import _managed_runtime_path_entries
+    from terminal_backends.local import _managed_runtime_path_entries
 
     root = tmp_path / ".hermes"
     profile = root / "profiles" / "dante"
