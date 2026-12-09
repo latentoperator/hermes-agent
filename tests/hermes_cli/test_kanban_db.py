@@ -1599,14 +1599,14 @@ def test_resolve_hermes_argv_module_actually_runs():
 
 def test_resolve_hermes_argv_uses_published_managed_launcher(tmp_path, monkeypatch):
     """An isolated store Python needs the install bootstrap, not bare ``-m``."""
-    from hermes_cli import _launchers
+    from hermes_cli import _launchers, _startup_fast
 
     repo = tmp_path / "source"
     launcher = repo / ".hermes" / "bin" / "hermes"
     launcher.parent.mkdir(parents=True)
     launcher.write_text("#!/bin/sh\nexit 0\n")
     launcher.chmod(0o755)
-    monkeypatch.setattr(kbd, "__file__", str(repo / "hermes_cli" / "kanban_db_dispatch.py"))
+    monkeypatch.setattr(_startup_fast, "project_root_str", lambda: str(repo))
     monkeypatch.setattr(_launchers, "resolve_store_python", lambda root: tmp_path / "store-python")
     monkeypatch.delenv("HERMES_BIN", raising=False)
     monkeypatch.setattr(kbd, "_safe_which_no_cwd", lambda name: "/tmp/planted/hermes")

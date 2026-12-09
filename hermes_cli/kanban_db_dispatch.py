@@ -2262,8 +2262,9 @@ def _module_hermes_argv() -> list[str]:
     """Invoke this install, including bootstrap for an isolated managed Python."""
     from pathlib import Path
     from hermes_cli._launchers import resolve_store_python, runtime_command
+    from hermes_cli._startup_fast import project_root_str
 
-    root = Path(__file__).resolve().parents[1]
+    root = Path(project_root_str())
     if resolve_store_python(root) is not None:
         # The daemon's launcher inserted the source tree into sys.path. Its
         # child does not inherit that insertion, so `sys.executable -m` fails
