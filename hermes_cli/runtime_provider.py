@@ -1390,7 +1390,7 @@ def _raise_if_model_cooling_down(provider: str, live: list, target_model: Option
     from agent.credential_pool import FAILURE_REASON_BILLING, STATUS_EXHAUSTED, _exhausted_until
     from agent.credential_pool_model_cooldowns import is_entitlement_bench, model_cooldown_until
     now = time.time()
-    model_scoped, windows, refused = False, [], 0
+    model_scoped, windows, refused, benched = False, [], 0, 0
     for entry in live:
         until = model_cooldown_until(entry, target_model)
         wide = _exhausted_until(entry, sole_credential=len(live) == 1) if entry.last_status == STATUS_EXHAUSTED else None
@@ -1399,6 +1399,7 @@ def _raise_if_model_cooling_down(provider: str, live: list, target_model: Option
             # Billing (as pool_billing_message classifies it, whatever the status code) or auth bench: no wait
             # ends it. It contributes no window; when no other row is model-scoped, the credential-wide
             # diagnosis names it.
+            benched += 1
             continue
         if until is None and wide is None:
             return  # a usable row: not this diagnostic's call
@@ -1412,13 +1413,16 @@ def _raise_if_model_cooling_down(provider: str, live: list, target_model: Option
     if not model_scoped:
         return  # credential-wide only: _raise_if_pool_cooling_down names it
     label = target_model or "the requested model"
+    others = (f" The other {benched} credential{'s are' if benched > 1 else ' is'} benched for billing or a rejected "
+              f"sign-in." if benched else "")
     if not windows:
-        raise AuthError(f"Provider '{provider}' does not serve {label} on any signed-in account; the login "
-                        "itself is valid. Choose another model, or let the configured fallback answer.",
-                        provider=provider, code=MODEL_RATE_LIMITED_CODE)
+        scope = "any signed-in account" if not benched else "the signed-in accounts that are not benched"
+        raise AuthError(f"Provider '{provider}' does not serve {label} on {scope}.{others} Choose another model, "
+                        "or let the configured fallback answer.", provider=provider, code=MODEL_RATE_LIMITED_CODE)
     reset = min(windows)
-    raise AuthError(f"Every '{provider}' credential is rate-limited for {label} until "
-                    f"{format_local_reset(reset)}; the login itself is valid.",
+    which = "Every" if not benched else "Every usable"
+    raise AuthError(f"{which} '{provider}' credential is rate-limited for {label}; the first is available again at "
+                    f"{format_local_reset(reset)}.{others}",
                     provider=provider, code=MODEL_RATE_LIMITED_CODE, retry_after=max(reset - now, 0.0))
 
 
@@ -1475,7 +1479,9 @@ def _raise_if_registered_provider_unresolved(requested_provider: str, provider: 
     # Compare the URLs the backend will actually send to: it strips every trailing slash (normalize strips one).
     explicit_url = _url(str(explicit_base_url or "").strip().rstrip("/"))
     own_url = _url(str(PROVIDER_REGISTRY[provider].inference_base_url or "").strip().rstrip("/"))
-    if explicit_url and (str(explicit_api_key or "").strip() or explicit_url != own_url):
+    # Only a key the backend would actually send counts as the caller's own credential: a blank, placeholder or
+    # too-short one is discarded there and the next (host-derived) candidate would be used instead.
+    if explicit_url and (has_usable_secret(explicit_api_key) or explicit_url != own_url):
         return  # the provider's own URL alone (stored by /model, sent every turn) still means "this provider"
     from agent.credential_pool import STATUS_DEAD
     from hermes_cli.runtime_readiness import missing_credentials_suffix

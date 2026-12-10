@@ -264,3 +264,36 @@ def test_an_auth_bench_is_not_described_as_a_rate_limit(plugin_config, tmp_path)
         rp.resolve_runtime_provider(target_model=_MODEL)
     assert exc.value.code == "missing_credentials"
     assert "cooling down" in str(exc.value) and "(401)" in str(exc.value) and "429" not in str(exc.value)
+
+
+@pytest.mark.parametrize("key", ["", "   ", "changeme", "x", "***"])
+def test_an_unusable_explicit_key_does_not_unlock_the_providers_own_url(plugin_config, monkeypatch, key):
+    """The backend discards an unusable key and would send a host-derived one instead: not the caller's choice."""
+    monkeypatch.setenv("EXAMPLE_API_KEY", "fixture-host-derived-key")
+    with pytest.raises(AuthError):
+        rp.resolve_runtime_provider(requested=_PROVIDER, explicit_base_url=_URL, explicit_api_key=key,
+                                    target_model=_MODEL)
+
+
+def test_a_usable_explicit_key_on_the_providers_own_url_is_served(plugin_config):
+    runtime = rp.resolve_runtime_provider(requested=_PROVIDER, explicit_base_url=_URL,
+                                          explicit_api_key="fixture-explicit-key-0123456789", target_model=_MODEL)
+    assert (runtime["base_url"], runtime["api_key"]) == (_URL, "fixture-explicit-key-0123456789")
+
+
+def test_mixed_pool_messages_do_not_assign_one_cause_to_every_row(plugin_config, tmp_path):
+    import time
+
+    now = time.time()
+    billed = {"last_status": "exhausted", "last_status_at": now, "last_error_code": 402, "failure_reason": "billing"}
+    _pool(tmp_path, billed, {"model_cooldowns": {_MODEL: now + 600}, "model_cooldown_kinds": {_MODEL: "window"}})
+    with pytest.raises(AuthError) as exc:
+        rp.resolve_runtime_provider(target_model=_MODEL)
+    assert "Every usable" in str(exc.value) and "benched for billing" in str(exc.value)
+
+    _pool(tmp_path, billed, {"model_cooldowns": {_MODEL: now + 86400 * 365},
+                             "model_cooldown_kinds": {_MODEL: "entitlement"}})
+    with pytest.raises(AuthError) as exc:
+        rp.resolve_runtime_provider(target_model=_MODEL)
+    assert exc.value.retry_after is None
+    assert "any signed-in account" not in str(exc.value) and "not benched" in str(exc.value)
