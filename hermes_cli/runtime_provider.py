@@ -1380,14 +1380,14 @@ def _raise_if_model_cooling_down(provider: str, live: list, target_model: Option
     that lacks the model): a wait or a model refusal, not a lost login. Raised with ``model_rate_limited`` so
     the fallback walker does not ask for a sign-in; a timed window carries ``retry_after`` (the soonest row's
     LATEST block, model or credential-wide) for cron's quota hold. A model-less caller is blocked by any active
-    model window, exactly as pool selection is (``model_cooldown_until``). A credential-wide bench that is not a
-    429 (billing, auth) is left to the credential-wide checks."""
+    model window, exactly as pool selection is (``model_cooldown_until``). A row on a billing or auth bench waits
+    on nothing: it adds no window, and a pool with no model-scoped block is left to the credential-wide checks."""
     if not live:
         return
     import time
 
     from agent.auxiliary_unavailable import format_local_reset
-    from agent.credential_pool import STATUS_EXHAUSTED, _exhausted_until
+    from agent.credential_pool import FAILURE_REASON_BILLING, STATUS_EXHAUSTED, _exhausted_until
     from agent.credential_pool_model_cooldowns import is_entitlement_bench, model_cooldown_until
     now = time.time()
     model_scoped, windows, refused = False, [], 0
@@ -1395,8 +1395,11 @@ def _raise_if_model_cooling_down(provider: str, live: list, target_model: Option
         until = model_cooldown_until(entry, target_model)
         wide = _exhausted_until(entry, sole_credential=len(live) == 1) if entry.last_status == STATUS_EXHAUSTED else None
         wide = wide if wide is not None and wide > now else None
-        if wide is not None and entry.last_error_code != 429:
-            return  # billing / auth bench: its own remedy, decided by _raise_if_pool_cooling_down
+        if wide is not None and (entry.last_error_code != 429 or entry.failure_reason == FAILURE_REASON_BILLING):
+            # Billing (as pool_billing_message classifies it, whatever the status code) or auth bench: no wait
+            # ends it. It contributes no window; when no other row is model-scoped, the credential-wide
+            # diagnosis names it.
+            continue
         if until is None and wide is None:
             return  # a usable row: not this diagnostic's call
         model_scoped = model_scoped or until is not None
@@ -1426,8 +1429,9 @@ def _raise_if_pool_cooling_down(provider: str, pool, entries: list) -> None:
     code, so the fallback walker does not attach a re-login instruction to an exhausted balance."""
     import time
 
-    from agent.auxiliary_unavailable import pool_billing_message, pool_cooldown_message
+    from agent.auxiliary_unavailable import format_local_reset, pool_billing_message, pool_cooldown_message
     from agent.credential_pool import STATUS_DEAD, _exhausted_until
+    from hermes_constants import profile_cli_selector
     billing = pool_billing_message(provider, pool=pool)
     if billing:
         raise AuthError(billing, provider=provider, code="no_usable_credits")
@@ -1436,7 +1440,15 @@ def _raise_if_pool_cooling_down(provider: str, pool, entries: list) -> None:
         return
     live = [e for e in entries if e.last_status != STATUS_DEAD]
     if not all(e.last_error_code == 429 for e in live):
-        raise AuthError(message, provider=provider, code="missing_credentials")
+        # The generic wording names a 429; an auth bench (401/403) is a rejected sign-in that is cooling down.
+        resets = [u for e in live if (u := _exhausted_until(e, sole_credential=len(live) == 1)) is not None]
+        codes = ", ".join(sorted({str(e.last_error_code) for e in live if e.last_error_code})) or "unknown status"
+        which = "its only credential is" if len(live) == 1 else f"all {len(live)} credentials are"
+        when = f"; the next one resets at {format_local_reset(min(resets))}" if resets else ""
+        raise AuthError(f"Provider '{provider}' is set in config.yaml but {which} cooling down after the provider "
+                        f"rejected it ({codes}){when}. Sign in again with `hermes {profile_cli_selector()}auth add "
+                        f"{provider}`, or switch to a different provider with `hermes model`.",
+                        provider=provider, code="missing_credentials")
     # A carried wait lets cron's quota hold park the job until the first row's reset (cron/quota_hold.py).
     resets = [u for e in live if (u := _exhausted_until(e, sole_credential=len(live) == 1)) is not None]
     raise AuthError(message, provider=provider, code=auth_mod.CODEX_RATE_LIMITED_CODE,
@@ -1460,8 +1472,10 @@ def _raise_if_registered_provider_unresolved(requested_provider: str, provider: 
     if requested_provider == "auto" or provider in ("openrouter", "custom") or provider not in PROVIDER_REGISTRY:
         return
     from hermes_cli.route_identity import normalize_route_base_url as _url
-    explicit_url = _url(str(explicit_base_url or "").strip())
-    if explicit_url and (str(explicit_api_key or "").strip() or explicit_url != _url(PROVIDER_REGISTRY[provider].inference_base_url)):
+    # Compare the URLs the backend will actually send to: it strips every trailing slash (normalize strips one).
+    explicit_url = _url(str(explicit_base_url or "").strip().rstrip("/"))
+    own_url = _url(str(PROVIDER_REGISTRY[provider].inference_base_url or "").strip().rstrip("/"))
+    if explicit_url and (str(explicit_api_key or "").strip() or explicit_url != own_url):
         return  # the provider's own URL alone (stored by /model, sent every turn) still means "this provider"
     from agent.credential_pool import STATUS_DEAD
     from hermes_cli.runtime_readiness import missing_credentials_suffix

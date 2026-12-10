@@ -193,3 +193,74 @@ def test_a_billing_bench_beside_a_model_window_is_billing_not_a_wait(plugin_conf
         rp.resolve_runtime_provider(target_model=_MODEL)
     assert not is_rate_limited_auth_error(exc.value)
     assert exc.value.code == "no_usable_credits"
+
+
+@pytest.mark.parametrize("suffix", ["", "/", "//", "///"])
+def test_the_providers_own_url_is_never_an_override(plugin_config, monkeypatch, suffix):
+    """The backend strips every trailing slash, so any spelling of the provider's own URL means "this provider"."""
+    monkeypatch.setenv("EXAMPLE_API_KEY", "fixture-host-derived-key")
+    with pytest.raises(AuthError):
+        rp.resolve_runtime_provider(requested=_PROVIDER, explicit_base_url=_URL + suffix, target_model=_MODEL)
+    _runtime, entry = rp.resolve_runtime_with_fallback(plugin_config, requested=_PROVIDER,
+                                                       explicit_base_url=_URL + suffix, target_model=_MODEL)
+    assert entry == _BACKUP
+
+
+def _pool(tmp_path, *rows):
+    import json
+
+    base = {"label": "Test", "auth_type": "oauth", "priority": 0, "base_url": _URL}
+    rows = [{**base, "id": f"r{i}", "source": f"manual:r{i}", "access_token": f"fixture-token-{i}", **row}
+            for i, row in enumerate(rows)]
+    (tmp_path / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {_PROVIDER: rows}}),
+                                        encoding="utf-8")
+
+
+def test_a_billing_classified_429_beside_a_model_window_is_billing(plugin_config, tmp_path):
+    import time
+
+    from hermes_cli.auth import is_rate_limited_auth_error
+
+    now = time.time()
+    _pool(tmp_path, {"last_status": "exhausted", "last_status_at": now, "last_error_code": 429,
+                     "failure_reason": "billing", "last_error_reset_at": now + 3600,
+                     "model_cooldowns": {_MODEL: now + 600}, "model_cooldown_kinds": {_MODEL: "window"}})
+    with pytest.raises(AuthError) as exc:
+        rp.resolve_runtime_provider(target_model=_MODEL)
+    assert exc.value.code == "no_usable_credits" and not is_rate_limited_auth_error(exc.value)
+
+
+def test_a_billed_row_beside_a_row_on_a_model_window_is_a_wait(plugin_config, tmp_path):
+    """The second row serves the model again when its window ends: a wait, held by cron, no re-login."""
+    import time
+
+    from hermes_cli.auth import is_rate_limited_auth_error
+
+    now = time.time()
+    _pool(tmp_path,
+          {"last_status": "exhausted", "last_status_at": now, "last_error_code": 402, "failure_reason": "billing"},
+          {"model_cooldowns": {_MODEL: now + 600}, "model_cooldown_kinds": {_MODEL: "window"}})
+    with pytest.raises(AuthError) as exc:
+        rp.resolve_runtime_provider(target_model=_MODEL)
+    assert is_rate_limited_auth_error(exc.value) and 590 < exc.value.retry_after <= 600
+
+
+def test_two_independent_model_windows_wait_for_the_sooner(plugin_config, tmp_path):
+    import time
+
+    now = time.time()
+    _pool(tmp_path, {"model_cooldowns": {_MODEL: now + 600}, "model_cooldown_kinds": {_MODEL: "window"}},
+          {"model_cooldowns": {_MODEL: now + 300}, "model_cooldown_kinds": {_MODEL: "window"}})
+    with pytest.raises(AuthError) as exc:
+        rp.resolve_runtime_provider(target_model=_MODEL)
+    assert 290 < exc.value.retry_after <= 300
+
+
+def test_an_auth_bench_is_not_described_as_a_rate_limit(plugin_config, tmp_path):
+    import time
+
+    _pool(tmp_path, {"last_status": "exhausted", "last_status_at": time.time(), "last_error_code": 401})
+    with pytest.raises(AuthError) as exc:
+        rp.resolve_runtime_provider(target_model=_MODEL)
+    assert exc.value.code == "missing_credentials"
+    assert "cooling down" in str(exc.value) and "(401)" in str(exc.value) and "429" not in str(exc.value)
