@@ -1308,8 +1308,7 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
          keyless fallback as ``auth_error``) → minimax-oauth
          → external-process → anthropic env → bedrock → registry api_key providers
       8. OpenRouter / bare-custom fallback — except for an explicitly requested registered provider
-         nothing above could resolve (signed-out OAuth plugin, dead pool): typed AuthError instead, unless
-         the fallback rung picked a non-OpenRouter endpoint bound to its own credential
+         nothing above could resolve (signed-out OAuth plugin, dead pool): typed AuthError instead
       9. ``model.openai_runtime`` overlay (openai/openai-codex, named custom providers): rewrites the picked rung's
          api_mode to ``codex_app_server``; the rung's credential/endpoint is then not used
     target_model overrides model_cfg["default"] when computing provider-specific api_mode (e.g.
@@ -1376,22 +1375,14 @@ def _names_registered_provider(requested_provider: str) -> bool:
     return provider not in ("openrouter", "custom") and provider in PROVIDER_REGISTRY
 
 
-def _credential_bound_endpoint(fallback: dict[str, Any]) -> bool:
-    """The fallback rung picked a deliberate endpoint that carries its own credential (``CUSTOM_BASE_URL`` or
-    an ``OPENAI_BASE_URL``-bound key): not OpenRouter, and not authorized by an unrelated ``OPENROUTER_API_KEY``
-    (the non-OpenRouter branch of the fallback rung never sends that key)."""
-    from hermes_cli.route_identity import normalize_route_base_url as _url
-    url = str(fallback.get("base_url") or "")
-    mirror = get_secret_str("OPENROUTER_BASE_URL", "").strip()
-    return (has_usable_secret(fallback.get("api_key")) and bool(url) and not base_url_host_matches(url, "openrouter.ai")
-            and not (mirror and _url(url) == _url(mirror)))
-
-
 def _raise_if_model_cooling_down(provider: str, live: list, target_model: Optional[str]) -> None:
-    """Every live row is benched for *target_model* only (a model-scoped 429 window, or a plan that lacks the
-    model): a wait or a model refusal, not a lost login. Raised with ``model_rate_limited`` so the fallback walker
-    does not ask for a sign-in; a timed window carries ``retry_after`` for cron's quota hold."""
-    if not target_model or not live:
+    """Every live row is blocked and at least one block is model-scoped (a 429 window on one model, or a plan
+    that lacks the model): a wait or a model refusal, not a lost login. Raised with ``model_rate_limited`` so
+    the fallback walker does not ask for a sign-in; a timed window carries ``retry_after`` (the soonest row's
+    LATEST block, model or credential-wide) for cron's quota hold. A model-less caller is blocked by any active
+    model window, exactly as pool selection is (``model_cooldown_until``). A credential-wide bench that is not a
+    429 (billing, auth) is left to the credential-wide checks."""
+    if not live:
         return
     import time
 
@@ -1399,26 +1390,31 @@ def _raise_if_model_cooling_down(provider: str, live: list, target_model: Option
     from agent.credential_pool import STATUS_EXHAUSTED, _exhausted_until
     from agent.credential_pool_model_cooldowns import is_entitlement_bench, model_cooldown_until
     now = time.time()
-    untils = [model_cooldown_until(e, target_model) for e in live]
-    if all(u is None for u in untils):
-        return  # nothing model-scoped: the credential-wide checks decide
-    windows = []
-    for entry, until in zip(live, untils):
-        if until is None:
-            # A row with no model cooldown counts only while a credential-wide 429 window benches it.
-            wide = (_exhausted_until(entry, sole_credential=len(live) == 1)
-                    if entry.last_status == STATUS_EXHAUSTED and entry.last_error_code == 429 else None)
-            if wide is None or wide <= now:
-                return
-            windows.append(wide)
-        elif not is_entitlement_bench(entry, target_model, until, now):
-            windows.append(until)
+    model_scoped, windows, refused = False, [], 0
+    for entry in live:
+        until = model_cooldown_until(entry, target_model)
+        wide = _exhausted_until(entry, sole_credential=len(live) == 1) if entry.last_status == STATUS_EXHAUSTED else None
+        wide = wide if wide is not None and wide > now else None
+        if wide is not None and entry.last_error_code != 429:
+            return  # billing / auth bench: its own remedy, decided by _raise_if_pool_cooling_down
+        if until is None and wide is None:
+            return  # a usable row: not this diagnostic's call
+        model_scoped = model_scoped or until is not None
+        if until is not None and target_model and is_entitlement_bench(entry, target_model, until, now):
+            if wide is None:
+                refused += 1
+                continue
+            until = None  # the plan refuses the model anyway; only the credential-wide window is a wait
+        windows.append(max(u for u in (until, wide) if u is not None))
+    if not model_scoped:
+        return  # credential-wide only: _raise_if_pool_cooling_down names it
+    label = target_model or "the requested model"
     if not windows:
-        raise AuthError(f"Provider '{provider}' does not serve {target_model} on any signed-in account; the login "
+        raise AuthError(f"Provider '{provider}' does not serve {label} on any signed-in account; the login "
                         "itself is valid. Choose another model, or let the configured fallback answer.",
                         provider=provider, code=MODEL_RATE_LIMITED_CODE)
     reset = min(windows)
-    raise AuthError(f"Every '{provider}' credential is rate-limited for {target_model} until "
+    raise AuthError(f"Every '{provider}' credential is rate-limited for {label} until "
                     f"{format_local_reset(reset)}; the login itself is valid.",
                     provider=provider, code=MODEL_RATE_LIMITED_CODE, retry_after=max(reset - now, 0.0))
 
@@ -1448,8 +1444,7 @@ def _raise_if_pool_cooling_down(provider: str, pool, entries: list) -> None:
 
 
 def _raise_if_registered_provider_unresolved(requested_provider: str, provider: str, explicit_api_key,
-                                             explicit_base_url, target_model: Optional[str] = None
-                                             ) -> Optional[dict[str, Any]]:
+                                             explicit_base_url, target_model: Optional[str] = None) -> None:
     """An explicitly selected registered provider is authoritative, whatever its auth type. Every
     rung that could build its runtime (credential pool, OAuth store, external process, env key)
     has already declined, so the OpenRouter fallback would send the request — with an unrelated
@@ -1458,18 +1453,16 @@ def _raise_if_registered_provider_unresolved(requested_provider: str, provider: 
     ``fallback_providers`` chain decides. ``auto`` keeps the OpenRouter default, and an explicit
     ``--base-url`` other than the provider's own, or any with its own ``--api-key`` (fallback entry, cron
     job, ``/model`` providers block), names the endpoint itself, which the fallback rung serves as given.
-    A fallback-rung endpoint bound to its own credential (``CUSTOM_BASE_URL``, an ``OPENAI_BASE_URL``-bound
-    key) is likewise served: returned here so the caller does not resolve it twice. None means "not this
-    guard's call": the caller resolves the fallback rung itself."""
+    Environment-derived endpoints (``CUSTOM_BASE_URL``, ``OPENROUTER_BASE_URL``, an ``OPENAI_BASE_URL`` binding)
+    are not a route choice for a named provider: inferring their ownership from the final URL let mirrors and
+    unrelated keys through, so they do not override the selection.
+    A pool that is merely cooling down (per model or credential-wide) is named as a wait, not a lost login."""
     if requested_provider == "auto" or provider in ("openrouter", "custom") or provider not in PROVIDER_REGISTRY:
-        return None
+        return
     from hermes_cli.route_identity import normalize_route_base_url as _url
     explicit_url = _url(str(explicit_base_url or "").strip())
     if explicit_url and (str(explicit_api_key or "").strip() or explicit_url != _url(PROVIDER_REGISTRY[provider].inference_base_url)):
-        return None  # the provider's own URL alone (stored by /model, sent every turn) still means "this provider"
-    fallback = _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url)
-    if _credential_bound_endpoint(fallback):
-        return fallback
+        return  # the provider's own URL alone (stored by /model, sent every turn) still means "this provider"
     from agent.credential_pool import STATUS_DEAD
     from hermes_cli.runtime_readiness import missing_credentials_suffix
     from hermes_constants import profile_cli_selector
@@ -1540,9 +1533,9 @@ def _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, targe
     pconfig = PROVIDER_REGISTRY.get(provider)
     if pconfig and pconfig.auth_type == "api_key":
         yield _api_key_provider_runtime(provider, pconfig, requested_provider, model_cfg, target_model)
-    fallback = (_raise_if_registered_provider_unresolved(requested_provider, provider, explicit_api_key,
-                                                         explicit_base_url, target_model)
-                or _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url))
+    _raise_if_registered_provider_unresolved(requested_provider, provider, explicit_api_key, explicit_base_url,
+                                             target_model)
+    fallback = _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url)
     if swallowed_auth_error is not None and not fallback.get("api_key"):
         fallback["auth_error"] = swallowed_auth_error
     yield fallback

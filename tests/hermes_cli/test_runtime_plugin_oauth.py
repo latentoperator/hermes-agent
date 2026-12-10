@@ -90,27 +90,23 @@ def test_a_named_request_is_not_served_by_the_profiles_local_endpoint(plugin_con
     assert rp.resolve_runtime_provider(requested="auto")["base_url"] == "http://127.0.0.1:11434/v1"
 
 
-def test_an_endpoint_bound_to_its_own_env_key_is_served(plugin_config, monkeypatch):
-    """``OPENAI_BASE_URL`` binding ``OPENAI_API_KEY`` to the requested URL is a deliberate credential, not OpenRouter."""
-    monkeypatch.setenv("OPENAI_BASE_URL", _URL)
-    monkeypatch.setenv("OPENAI_API_KEY", "fixture-bound-key")
-    runtime = rp.resolve_runtime_provider(requested=_PROVIDER, explicit_base_url=_URL, target_model=_MODEL)
-    assert (runtime["base_url"], runtime["api_key"]) == (_URL, "fixture-bound-key")
-
-
-def test_a_custom_base_url_proxy_with_its_host_key_is_served(plugin_config, monkeypatch):
-    monkeypatch.setenv("CUSTOM_BASE_URL", "https://proxy.invalid/v1")
-    monkeypatch.setenv("PROXY_API_KEY", "fixture-proxy-key")
-    runtime = rp.resolve_runtime_provider(target_model=_MODEL)
-    assert (runtime["base_url"], runtime["api_key"]) == ("https://proxy.invalid/v1", "fixture-proxy-key")
-
-
-def test_an_openrouter_mirror_is_still_openrouter(plugin_config, monkeypatch):
-    monkeypatch.setenv("OPENROUTER_BASE_URL", "https://mirror.invalid/v1")
-    monkeypatch.setenv("MIRROR_API_KEY", "fixture-mirror-key")
-    with pytest.raises(AuthError) as exc:
-        rp.resolve_runtime_provider(target_model=_MODEL)
-    assert exc.value.code == "missing_credentials"
+@pytest.mark.parametrize("env", [
+    {"OPENAI_BASE_URL": _URL, "OPENAI_API_KEY": "fixture-bound-key"},
+    {"CUSTOM_BASE_URL": "https://proxy.invalid/v1", "PROXY_API_KEY": "fixture-proxy-key"},
+    {"CUSTOM_BASE_URL": "https://api.openai.com/v1", "OPENAI_API_KEY": "sk-or-fixture-legacy"},
+    {"OPENROUTER_BASE_URL": "https://mirror.invalid/v1//", "MIRROR_API_KEY": "fixture-mirror-key"},
+    {"OPENROUTER_BASE_URL": "not a url", "CUSTOM_BASE_URL": "https://proxy.invalid/v1"},
+])
+def test_environment_endpoints_do_not_override_a_named_provider(plugin_config, monkeypatch, env):
+    """Env-derived endpoints are not a route choice for a named provider: the configured chain decides."""
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    for kwargs in ({}, {"requested": _PROVIDER, "explicit_base_url": _URL}):
+        with pytest.raises(AuthError) as exc:
+            rp.resolve_runtime_provider(target_model=_MODEL, **kwargs)
+        assert (exc.value.provider, exc.value.code) == (_PROVIDER, "missing_credentials")
+    _runtime, entry = rp.resolve_runtime_with_fallback(plugin_config, target_model=_MODEL)
+    assert entry == _BACKUP
 
 
 def test_a_model_scoped_window_is_a_wait_not_a_missing_login(plugin_config):
@@ -155,3 +151,45 @@ def test_a_billing_bench_carries_no_relogin_instruction(plugin_config, tmp_path)
     with pytest.raises(AuthError) as exc:
         rp.resolve_runtime_provider(target_model=_MODEL)
     assert primary_auth_failure_from_exc(exc.value, _PROVIDER) is None
+
+
+def test_a_model_less_caller_blocked_by_a_model_window_is_told_to_wait(plugin_config):
+    """Pool selection without a model is blocked by any active model window; so is the diagnostic."""
+    import time
+
+    from hermes_cli.auth import is_rate_limited_auth_error
+
+    _sign_in(model_cooldowns={_MODEL: time.time() + 600}, model_cooldown_kinds={_MODEL: "window"})
+    with pytest.raises(AuthError) as exc:
+        rp.resolve_runtime_provider()
+    assert is_rate_limited_auth_error(exc.value) and 590 < exc.value.retry_after <= 600
+
+
+def test_the_wait_is_the_rows_latest_block(plugin_config):
+    import time
+
+    now = time.time()
+    _sign_in(model_cooldowns={_MODEL: now + 600}, model_cooldown_kinds={_MODEL: "window"},
+             last_status="exhausted", last_status_at=now, last_error_code=429, last_error_reset_at=now + 3600)
+    with pytest.raises(AuthError) as exc:
+        rp.resolve_runtime_provider(target_model=_MODEL)
+    assert 3590 < exc.value.retry_after <= 3600
+
+
+def test_a_billing_bench_beside_a_model_window_is_billing_not_a_wait(plugin_config, tmp_path):
+    import json
+    import time
+
+    from hermes_cli.auth import is_rate_limited_auth_error
+
+    now = time.time()
+    row = {"id": "test", "label": "Test", "auth_type": "oauth", "priority": 0, "source": "manual:test",
+           "base_url": _URL, "access_token": "fixture-access-token", "last_status": "exhausted",
+           "last_status_at": now, "last_error_code": 402, "failure_reason": "billing",
+           "model_cooldowns": {_MODEL: now + 600}, "model_cooldown_kinds": {_MODEL: "window"}}
+    (tmp_path / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {_PROVIDER: [row]}}),
+                                        encoding="utf-8")
+    with pytest.raises(AuthError) as exc:
+        rp.resolve_runtime_provider(target_model=_MODEL)
+    assert not is_rate_limited_auth_error(exc.value)
+    assert exc.value.code == "no_usable_credits"
