@@ -462,6 +462,76 @@ def test_review_dispatch_self_off_holds_only_implementer_reviews(
     assert set(spawned) == {ids["other"], *held}
 
 
+def _self_review_card(conn, title: str, reviewer=None) -> str:
+    tid = kb.create_task(conn, title=title, assignee="worker")
+    claimed = kb.claim_task(conn, tid)
+    assert claimed is not None
+    assert kb.request_review(conn, tid, summary="ready", reviewer=reviewer, expected_run_id=claimed.current_run_id)
+    return tid
+
+
+def test_held_reviews_are_idle_not_spawnable_for_gateway_health(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gateway's stuck-dispatcher probe (``has_spawnable_review``) shares the dispatcher's
+    hold rule: a review column holding only self-review cards is correctly idle, a mixed one
+    still has spawnable work, and probing writes no ``review_held`` event. With the key on
+    (default) the same held-only board counts as spawnable, as before."""
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    config = kanban_home / "config.yaml"
+    config.write_text("kanban:\n  review_dispatch_self: false\n", encoding="utf-8")
+    with kbc.connect() as conn:
+        held = _self_review_card(conn, "held")
+        assert kbd.has_spawnable_review(conn) is False
+        assert _events(conn, held, kind="review_held") == []
+
+        _self_review_card(conn, "other", reviewer="reviewer")
+        assert kbd.has_spawnable_review(conn) is True
+        assert _events(conn, held, kind="review_held") == []
+
+    config.write_text("kanban:\n  review_dispatch_self: true\n", encoding="utf-8")
+    with kbc.connect() as conn:
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id != ?", (held,))
+        conn.commit()
+        assert kbd.has_spawnable_review(conn) is True
+
+
+def test_one_review_held_event_per_hold_across_comments(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A comment during a hold does not start a new one; a reassignment does (the hold's
+    owner changed), and a dry run never writes."""
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    (kanban_home / "config.yaml").write_text("kanban:\n  review_dispatch_self: false\n", encoding="utf-8")
+    spawned: list[str] = []
+    with kbc.connect() as conn:
+        tid = _self_review_card(conn, "held")
+
+        def held() -> int:
+            return len(_events(conn, tid, kind="review_held"))
+
+        assert kbd.dispatch_once(conn, spawn_fn=lambda t, w: spawned.append(t.id), dry_run=True).review_held == [tid]
+        assert held() == 0
+        kbd.dispatch_once(conn, spawn_fn=lambda t, w: spawned.append(t.id))
+        kbd.dispatch_once(conn, spawn_fn=lambda t, w: spawned.append(t.id))
+        assert held() == 1
+        kb.add_comment(conn, tid, "human", "looking at it")
+        kbd.dispatch_once(conn, spawn_fn=lambda t, w: spawned.append(t.id))
+        assert held() == 1
+
+        assert kb.assign_task(conn, tid, "helper")
+        assert kb.assign_task(conn, tid, "worker")
+        kbd.dispatch_once(conn, spawn_fn=lambda t, w: spawned.append(t.id))
+        assert held() == 2
+        task = kb.get_task(conn, tid)
+        assert task is not None and task.status == "review"
+    assert spawned == []
+
+
 def test_active_pr_guard_skipped_for_review_lane_but_defers_ready_lane(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

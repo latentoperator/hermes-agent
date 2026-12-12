@@ -1106,8 +1106,9 @@ def _classify_dead_worker_exit(
         return _DeadWorker(
             kind, code,
             f"pid {pid} exited on a terminal configuration error (exit {code}): the provider rejected "
-            "this profile's credential or model, or the card's required skills are not installed "
-            "on it — fix the configuration, then unblock.",
+            "this profile's credential or model, or the card's required skills are unavailable on it "
+            "(absent, archived, disabled or unreadable) — check the configuration and that the "
+            "skill reads, then unblock.",
             "crashed",
             {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "terminal_provider": True},
             terminal_provider=True,
@@ -1635,13 +1636,17 @@ def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
         "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL",
         (status,),
     ).fetchall()
-    if not rows:
+    return _any_spawnable_assignee({row["assignee"] for row in rows})
+
+
+def _any_spawnable_assignee(assignees: set[str]) -> bool:
+    if not assignees:
         return False
     profile_exists = _profile_exists_fn()
     if profile_exists is None:
         # Can't introspect — assume spawnable, preserve legacy behavior.
         return True
-    return any(profile_exists(row["assignee"]) for row in rows)
+    return any(profile_exists(assignee) for assignee in assignees)
 
 
 def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
@@ -1655,8 +1660,14 @@ def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
 
 
 def has_spawnable_review(conn: sqlite3.Connection) -> bool:
-    """:func:`has_spawnable_ready` for the review column."""
-    return _has_spawnable(conn, "review")
+    """:func:`has_spawnable_ready` for the review column. With ``kanban.review_dispatch_self``
+    off, a card the dispatcher holds for a human (:func:`_held_for_self_review`) is correctly
+    idle, not spawnable work; read-only, so a health probe writes no ``review_held`` event."""
+    if review_dispatch_self_enabled():
+        return _has_spawnable(conn, "review")
+    return _any_spawnable_assignee({
+        row["assignee"] for row in _lane_rows(conn, "review")
+        if row["assignee"] and not _held_for_self_review(conn, row)})
 
 
 def review_dispatch_self_enabled() -> bool:
@@ -1671,22 +1682,41 @@ def review_dispatch_self_enabled() -> bool:
         return True
 
 
+def _held_for_self_review(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    """Whether review ``row``'s assignee is the implementer of its latest ``review_requested``
+    handoff — the card ``review_dispatch_self: false`` holds. The one eligibility rule the
+    dispatch tick and the gateway health probe share."""
+    event = _kb._latest_event(conn, row["id"], "review_requested")
+    implementer = _kb._json_dict(_kb._row_get(event, "payload")).get("implementer")
+    return bool(implementer and implementer == row["assignee"])
+
+
 def _review_rows_without_self_review(
     conn: sqlite3.Connection, review_rows: list[sqlite3.Row], result: DispatchResult, *, dry_run: bool,
 ) -> list[sqlite3.Row]:
-    """``review_rows`` minus cards whose assignee is the implementer of their latest
-    ``review_requested`` handoff; each held card gets one ``review_held`` event (not one per tick)."""
+    """``review_rows`` minus :func:`_held_for_self_review` cards; each hold gets one
+    ``review_held`` event (:func:`_record_review_hold`), not one per tick."""
     kept = []
     for row in review_rows:
-        event = _kb._latest_event(conn, row["id"], "review_requested")
-        implementer = _kb._json_dict(_kb._row_get(event, "payload")).get("implementer")
-        if not (implementer and implementer == row["assignee"]):
+        if not _held_for_self_review(conn, row):
             kept.append(row)
             continue
         result.review_held.append(row["id"])
         if not dry_run:
-            _append_event_once(conn, row["id"], "review_held", {"reason": "self_review", "assignee": row["assignee"]})
+            _record_review_hold(conn, row["id"], row["assignee"])
     return kept
+
+
+def _record_review_hold(conn: sqlite3.Connection, task_id: str, assignee: str) -> None:
+    """One ``review_held`` row per hold. A hold starts at the card's latest review handoff or
+    assignment change; comments and other activity inside it do not start a new one."""
+    with _kb.write_txn(conn):
+        recorded = conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'review_held' AND id > COALESCE(("
+            "SELECT MAX(id) FROM task_events WHERE task_id = ? AND kind IN ('review_requested', 'assigned')"
+            "), 0) LIMIT 1", (task_id, task_id)).fetchone()
+        if recorded is None:
+            _kb._append_event(conn, task_id, "review_held", {"reason": "self_review", "assignee": assignee})
 
 
 def _append_event_once(conn: sqlite3.Connection, task_id: str, kind: str, payload: dict) -> None:

@@ -41,10 +41,12 @@ def build_kanban_policy(connection, params, config):
             if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
                 raise AuthorityRefusal('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
-            skills = list(task.skills or ())
+            skills, required_skills = list(task.skills or ()), []
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
-                # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
-                skills = list(dict.fromkeys([*skills, 'sdlc-review']))
+                # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review,
+                # and a review that runs without it is no review, whatever else loaded.
+                required_skills = ['sdlc-review']
+                skills = list(dict.fromkeys([*skills, *required_skills]))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path
@@ -52,7 +54,7 @@ def build_kanban_policy(connection, params, config):
     policy = kanban_launch_policy(task, cwd, config, private)
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
-        skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
+        skills=skills, required_skills=required_skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
     context['db'] = str(path)
@@ -300,7 +302,8 @@ def _run_worker_turns(agent, frame, history):
         return result
     except KanbanSkillsUnavailable as exc:
         # Exit EX_CONFIG so the dispatcher blocks the card after this one spawn, naming the
-        # missing skills, instead of spending ``failure_limit`` identical crashes on it.
+        # unavailable skills, instead of spending ``failure_limit`` identical crashes on it. The
+        # message is already redacted and bounded like a final response (KanbanSkillsUnavailable).
         from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
         code, last_output = KANBAN_TERMINAL_PROVIDER_EXIT_CODE, str(exc)
         raise
@@ -415,18 +418,43 @@ def _stored_conversation(agent):
 
 
 class KanbanSkillsUnavailable(ValueError):
-    """None of the card's required skills load on this profile (the review lane's ``sdlc-review``
-    archived, say): a configuration fault every respawn would hit again."""
+    """The card's lane skill (the review lane's ``sdlc-review``), or every skill it asked for, is
+    unavailable on this profile: absent, archived, disabled or unreadable, which the loader reports
+    alike. A configuration fault every respawn would hit again until someone checks the skill.
 
-    def __init__(self, missing):
-        super().__init__('kanban_skills_unavailable: ' + ', '.join(missing))
+    The message lands in ``worker_result`` and the dispatcher's block reason, so it gets the final
+    response's treatment: names redacted first (a cut through a token defeats the redactor), then
+    bounded to ``limit`` with the reason prefix kept and omitted names counted."""
+
+    PREFIX = 'kanban_skills_unavailable: '
+    NAME_LIMIT = 120
+
+    def __init__(self, names, limit=500):
+        from hermes_cli import kanban_db as kb
+        clipped = [n if len(n) <= self.NAME_LIMIT else n[:self.NAME_LIMIT - 1] + '…'
+                   for n in (kb.redact_review_value(str(name)) for name in names)]
+        text, shown = self.PREFIX, 0
+        for name in clipped:
+            rest = len(clipped) - shown - 1
+            reserve = len(f' (+{rest} more)') if rest else 0
+            piece = (', ' if shown else '') + name
+            if len(text) + len(piece) + reserve > limit:
+                break
+            text, shown = text + piece, shown + 1
+        if shown < len(clipped):
+            text += f' (+{len(clipped) - shown} more)'
+        super().__init__(text)
 
 
 def _run_task_turns(agent, frame, history, context):
     from agent.skill_commands import build_preloaded_skills_prompt
     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
-    if missing and not loaded:
-        raise KanbanSkillsUnavailable(missing)
+    # The lane's own skill is checked on its own: optional task skills that did load must not let a
+    # review start without sdlc-review. An optional miss stays non-fatal unless nothing loaded.
+    # (.get: a claim admitted before this key existed may still be queued across a restart.)
+    lane_missing = [name for name in context.get('required_skills', ()) if name not in loaded]
+    if lane_missing or (missing and not loaded):
+        raise KanbanSkillsUnavailable(lane_missing or missing)
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
     result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 

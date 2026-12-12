@@ -228,3 +228,50 @@ def test_worker_toolsets_come_from_the_assignee_profile_not_the_parent_config(tm
         build_kanban_policy(SimpleNamespace(authority=SimpleNamespace(profile_id=str(other_profile)),
                                             actor=actor, native_owner=True), params, root_only_kanban)
     assert json.loads(policy.kanban_json)["profile"] == "elias"
+
+
+def test_review_claim_marks_sdlc_review_as_the_lane_requirement(tmp_path, monkeypatch):
+    """Only a review-lane claim names ``sdlc-review`` as required: the worker then refuses to start
+    a review without it even when the card's own optional skills load, while an implementation
+    claim of the same card keeps every skill optional."""
+    import json
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    from gateway.session_contract import SessionActor
+    from gateway.session_kanban import build_kanban_policy
+
+    profile = tmp_path / "profiles" / "elias"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    monkeypatch.setattr("hermes_cli.profiles.resolve_profile_env", lambda name: str(profile))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    actor = SessionActor("owner", str(profile), frozenset({"session:create"}), "transport")
+    connection = SimpleNamespace(authority=SimpleNamespace(profile_id=str(profile)), actor=actor, native_owner=True)
+    config = {"model": {"default": "m", "provider": "custom"}}
+
+    def context(task):
+        params = dict(board="owned", task_id=task.id, run_id=task.current_run_id, claim_lock=task.claim_lock)
+        return json.loads(build_kanban_policy(connection, params, config)[0].kanban_json)
+
+    kb.create_board("owned")
+    with closing(connect(board="owned")) as conn:
+        task_id = kb.create_task(conn, title="t", body="b", assignee="elias", skills=["extra"],
+                                 workspace_kind="dir", workspace_path=str(workspace))
+        kb.recompute_ready(conn)
+        task = kb.claim_task(conn, task_id)
+        assert task is not None
+        implementation = context(task)
+        assert kb.request_review(conn, task_id, summary="ready", reviewer="elias",
+                                 expected_run_id=task.current_run_id)
+        task = kb.claim_review_task(conn, task_id)
+        assert task is not None
+        review = context(task)
+    assert (implementation["skills"], implementation["required_skills"]) == (["extra"], [])
+    assert (review["skills"], review["required_skills"]) == (["extra", "sdlc-review"], ["sdlc-review"])

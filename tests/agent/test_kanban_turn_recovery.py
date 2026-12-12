@@ -23,6 +23,8 @@ from pathlib import Path
 
 import pytest
 
+# Bound at import, before ``owner_worker`` stubs the attribute, for the real-loader tests.
+from agent.skill_commands import build_preloaded_skills_prompt as _REAL_PRELOAD
 from agent.kanban_turn_recovery import (
     DEFAULT_MAX_RECOVERY_ATTEMPTS,
     RECOVERY_DELAYS_SECONDS,
@@ -462,7 +464,7 @@ def owner_worker(tmp_path, clear_kanban_env, monkeypatch):
     monkeypatch.setattr(rec, "RECOVERY_DELAYS_SECONDS", (0.0,))
     monkeypatch.setattr("agent.skill_commands.build_preloaded_skills_prompt", lambda *a, **k: ("", [], []))
 
-    def install(script, *, goal_mode=False, expires=None, recovery=None):
+    def install(script, *, goal_mode=False, expires=None, recovery=None, skills=(), required_skills=None):
         if recovery is not None:
             monkeypatch.setenv("HERMES_KANBAN_TURN_RECOVERY", str(recovery))
         kb.init_db()
@@ -479,8 +481,10 @@ def owner_worker(tmp_path, clear_kanban_env, monkeypatch):
                     conn.execute("UPDATE task_runs SET claim_expires = ? WHERE id = ?",
                                  (expires, task.current_run_id))
         context = {"db": str(path), "task_id": task_id, "run_id": task.current_run_id,
-                   "claim_lock": task.claim_lock, "skills": [], "context": "", "goal_mode": goal_mode,
+                   "claim_lock": task.claim_lock, "skills": list(skills), "context": "", "goal_mode": goal_mode,
                    "goal_text": "g", "goal_max_turns": 2}
+        if required_skills is not None:
+            context["required_skills"] = list(required_skills)
         entered: list[str] = []
         seen = {"n": 0}
 
@@ -526,6 +530,73 @@ def test_missing_required_skills_exit_ex_config_before_any_model_turn(owner_work
     result = session_kanban.worker_result(context["db"], context)
     assert result["exit_code"] == KANBAN_TERMINAL_PROVIDER_EXIT_CODE
     assert result["last_output"] == "kanban_skills_unavailable: sdlc-review"
+
+
+def _install_skill(name: str) -> None:
+    """A minimal skill in the test HERMES_HOME, found by the real preload loader."""
+    from hermes_constants import get_hermes_home
+    skill = get_hermes_home() / "skills" / name / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(f"---\nname: {name}\ndescription: fixture {name}\n---\n\nUse {name}.\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("installed, runs", [
+    (("extra",), False),                 # review lane: an optional extra loaded, sdlc-review did not
+    (("extra", "sdlc-review"), True),    # review lane: everything loads
+])
+def test_review_lane_requires_sdlc_review_whatever_else_loads(owner_worker, monkeypatch, installed, runs):
+    """The review lane's own skill is checked independently of the card's optional skills: a
+    loaded extra must not let a review start without ``sdlc-review`` (real loader, real files)."""
+    from gateway import session_kanban
+    from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+    from agent import skill_commands
+
+    run, entered, context = owner_worker([_success()], skills=("extra", "sdlc-review"),
+                                         required_skills=("sdlc-review",))
+    monkeypatch.setattr(skill_commands, "build_preloaded_skills_prompt", _REAL_PRELOAD)
+    for name in installed:
+        _install_skill(name)
+    if runs:
+        assert run() == 0
+        assert len(entered) == 1 and "Use sdlc-review." in entered[0] and "Use extra." in entered[0]
+        return
+    with pytest.raises(ValueError, match="kanban_skills_unavailable: sdlc-review$"):
+        run()
+    assert entered == []
+    result = session_kanban.worker_result(context["db"], context)
+    assert result["exit_code"] == KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+
+
+@pytest.mark.parametrize("required", [(), None])  # ordinary lane; a claim queued before the key existed
+def test_ordinary_lane_partial_preload_still_runs(owner_worker, monkeypatch, required):
+    """Outside the review lane a typo'd or archived optional skill stays non-fatal while
+    another loads; only a fully unavailable set ends the run."""
+    run, entered, _ = owner_worker([_success()], skills=("extra", "typo"), required_skills=required)
+    monkeypatch.setattr("agent.skill_commands.build_preloaded_skills_prompt",
+                        lambda *a, **k: ("[extra]", ["extra"], ["typo"]))
+    assert run() == 0
+    assert entered and entered[0].startswith("[extra]")
+
+
+def test_skills_unavailable_output_is_redacted_then_bounded(owner_worker, monkeypatch):
+    """The unavailable-skill reason reaches ``worker_result`` and the block reason with the final
+    response's safeguards: redacted before the cut, at most 500 characters, reason prefix first,
+    omitted names counted rather than silently dropped."""
+    from gateway import session_kanban
+
+    secret = "sk-proj-" + "A1b2C3d4E5" * 6
+    names = ["x" * 700, f"tok={secret}", *(f"skill-{i:02d}" for i in range(60))]
+    run, entered, context = owner_worker([_success()])
+    monkeypatch.setattr("agent.skill_commands.build_preloaded_skills_prompt", lambda *a, **k: ("", [], names))
+    with pytest.raises(ValueError) as raised:
+        run()
+    assert entered == []
+    output = session_kanban.worker_result(context["db"], context)["last_output"]
+    assert output == str(raised.value)
+    assert output.startswith("kanban_skills_unavailable: " + "x" * 50) and len(output) <= 500
+    assert secret not in output and "x" * 121 not in output
+    shown = output.count("skill-")
+    assert shown < 60 and output.endswith(f" (+{60 - shown} more)")
 
 
 def test_recovers_in_place(owner_worker):
