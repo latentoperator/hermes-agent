@@ -192,6 +192,13 @@ def _cron_referenced_skills() -> set[str]:
         return set()
 
 
+# Skills the Kanban dispatcher force-loads into every worker of a lane, so a profile's
+# own use count never reflects that they are needed. The review lane spawns its worker with
+# ``sdlc-review`` (kanban_db_dispatch) and the worker exits when no required skill loads, so
+# archiving it on a profile turns every review handed to that profile into a crash loop.
+DISPATCHER_REQUIRED_SKILLS = frozenset({"sdlc-review"})
+
+
 def _archive_as_curator(_u, name: str) -> bool:
     """Archive via skill_usage with the ledger actor tagged 'curator', so the ledger entry reads as an autonomous transition, not a foreground call."""
     try:
@@ -218,7 +225,7 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> dict[str, int
     archive_cutoff = now - timedelta(days=get_archive_after_days())
     # Cron-referenced skills are in use by definition (usage only bumps when a
     # job fires, so paused/rare jobs would age them out). Treat as pinned.
-    protected = _cron_referenced_skills()
+    protected = _cron_referenced_skills() | DISPATCHER_REQUIRED_SKILLS
     counts = {"marked_stale": 0, "archived": 0, "reactivated": 0, "checked": 0, "seeded": 0}
 
     def _set(name: str, state: str, key: str) -> None:

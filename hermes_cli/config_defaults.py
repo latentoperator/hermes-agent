@@ -1839,6 +1839,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Auto-claim tasks in the review column and spawn the assigned profile with the bundled
         # sdlc-review skill. Disable where every review is done manually from the dashboard.
         "review_dispatch": True,
+        # Auto-dispatch a review card whose latest handoff leaves its own implementer assigned
+        # (request_review with no reviewer, or the implementer named as reviewer). False holds such
+        # cards in the review column for a human instead of spawning the implementer to approve itself.
+        "review_dispatch_self": True,
         # Seconds between dispatcher ticks. Lower = snappier pickup; higher = less SQL pressure.
         "dispatch_interval_seconds": 60,
         # Auto-block after this many consecutive non-success attempts (spawn_failed, timed_out,

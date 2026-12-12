@@ -325,6 +325,9 @@ kanban:
   review_dispatch: true            # default: spawn the assigned profile with
                                    # the bundled sdlc-review skill. Set false
                                    # for human-only review boards.
+  review_dispatch_self: true       # default: also dispatch a review card whose
+                                   # implementer is still assigned (no reviewer
+                                   # named). false holds it in review for a human.
   # dispatch_profiles: [sage]       # unset (key omitted): this home may claim
                                    # cards for any existing profile. Set to a
                                    # list (or comma-separated string) of profile

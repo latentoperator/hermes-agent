@@ -359,6 +359,30 @@ def _disable_prune_builtins(curator_env, monkeypatch):
     monkeypatch.setattr(u, "_prune_builtins_enabled", lambda: False)
 
 
+def test_dispatcher_required_review_skill_survives_prune_builtins(curator_env, monkeypatch):
+    """The Kanban review lane force-loads ``sdlc-review`` into its worker, so a profile's own
+    use count never shows it is needed. Archived by ``prune_builtins``, every review card handed
+    to that profile crashed its worker (``kanban_skills_unavailable``) in a retry loop. It must
+    survive the inactivity walk; an equally idle bundled skill still ages out."""
+    c = curator_env["curator"]
+    u = curator_env["usage"]
+    skills_dir = curator_env["home"] / "skills"
+    _write_skill(skills_dir, "sdlc-review")
+    _write_skill(skills_dir, "bundled-fixture")
+    (skills_dir / ".bundled_manifest").write_text(
+        "sdlc-review:deadbeef\nbundled-fixture:deadbeef\n", encoding="utf-8")
+    _enable_prune_builtins(curator_env, monkeypatch)
+    for name in ("sdlc-review", "bundled-fixture"):
+        _backdate(u, name, 200)
+
+    c.apply_automatic_transitions()
+
+    usage = u.load_usage()
+    assert usage["sdlc-review"]["state"] == u.STATE_ACTIVE
+    assert (skills_dir / "sdlc-review" / "SKILL.md").exists()
+    assert usage["bundled-fixture"]["state"] == u.STATE_ARCHIVED
+
+
 def _write_bundled_and_agent(curator_env, u):
     """One bundled built-in, one ``skills.disabled`` agent skill and one plain agent-created skill under the test home."""
     skills_dir = curator_env["home"] / "skills"

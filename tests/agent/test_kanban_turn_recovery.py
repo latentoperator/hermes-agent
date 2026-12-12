@@ -510,6 +510,24 @@ def owner_worker(tmp_path, clear_kanban_env, monkeypatch):
     return install
 
 
+def test_missing_required_skills_exit_ex_config_before_any_model_turn(owner_worker, monkeypatch):
+    """A card whose required skills are absent on the profile (the review lane's ``sdlc-review``)
+    books EX_CONFIG with the missing names, so the dispatcher blocks it after this one spawn
+    instead of re-spawning an identical failure until ``failure_limit``."""
+    from gateway import session_kanban
+    from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+
+    run, entered, context = owner_worker([_success()])
+    monkeypatch.setattr("agent.skill_commands.build_preloaded_skills_prompt",
+                        lambda *a, **k: ("", [], ["sdlc-review"]))
+    with pytest.raises(ValueError, match="kanban_skills_unavailable: sdlc-review"):
+        run()
+    assert entered == []
+    result = session_kanban.worker_result(context["db"], context)
+    assert result["exit_code"] == KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+    assert result["last_output"] == "kanban_skills_unavailable: sdlc-review"
+
+
 def test_recovers_in_place(owner_worker):
     run, entered, context = owner_worker([_failed(), _success()], recovery=2)
 

@@ -286,7 +286,14 @@ def owner_reclaim_blocked_after_kill(conn, task_id, *, signalled: bool) -> bool:
 
 
 def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
-    """The exit code a managed run's authority recorded for the task's CURRENT run, else None.
+    """The exit code a managed run's authority recorded for the task's CURRENT run, else None."""
+    result = managed_run_result(conn, task_id, worker_pid, claim_lock)
+    return None if result is None else result.get('exit_code')
+
+
+def managed_run_result(conn, task_id, worker_pid, claim_lock):
+    """The ``worker_result`` payload a managed run's authority recorded for the task's CURRENT
+    run (``exit_code``, ``last_output``), else None.
 
     Managed interpreters are children of the authority, not the dispatcher, so their result is
     read from the run's ``worker_result`` event (it survives a dispatcher restart and cannot be
@@ -306,4 +313,4 @@ def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
 
     result, bound = latest('worker_result'), latest('worker_bound')
     pids = {worker_pid, *([bound.get('pid')] if bound.get('claim_lock') == claim_lock else [])}
-    return result.get('exit_code') if result.get('claim_lock') == claim_lock and result.get('pid') in pids else None
+    return result if result.get('claim_lock') == claim_lock and result.get('pid') in pids else None

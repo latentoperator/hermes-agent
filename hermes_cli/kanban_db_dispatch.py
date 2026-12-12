@@ -92,6 +92,10 @@ class DispatchResult:
     Code terminal like ``orion-cc``), not a Hermes profile. Expected steady-state
     on multi-lane setups, NOT operator-actionable; tracked apart so health
     telemetry can tell "stuck" from "correctly idle"."""
+    review_held: list[str] = field(default_factory=list)
+    """Review task ids left in ``review`` because ``kanban.review_dispatch_self``
+    is off and the latest handoff keeps its implementer assigned: a human (or a
+    named reviewer) owns them, so they are correctly idle, not stuck."""
     skipped_per_profile_capped: list[tuple[str, str, int]] = field(default_factory=list)
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
@@ -1029,17 +1033,20 @@ class _DeadWorker:
 
 def _classify_dead_worker(
     pid: int, claimer: Optional[str], exit_code=None, *, task_id: Optional[str] = None,
-    board: Optional[str] = None,
+    board: Optional[str] = None, run_output: Optional[str] = None,
 ) -> _DeadWorker:
     """Map a dead worker's reaped exit status to its reclaim bookkeeping.
 
     A clean exit or a crash carries the worker's own last output (``worker_output``
     in the event payload, appended to the error text) so the board and the retry
     worker see WHY instead of a bare label; a rate-limited requeue does not need it.
+    ``run_output`` is a managed run's exact-attempt ``last_output``: it replaces the
+    per-task log tail, which spans attempts and would quote the previous run's words
+    for a worker that died before printing any.
     """
     dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
     if task_id and not dead.rate_limited:
-        worker_output = _worker_final_output(task_id, board=board)
+        worker_output = run_output if run_output is not None else _worker_final_output(task_id, board=board)
         if worker_output:
             dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
             dead.event_payload["worker_output"] = worker_output
@@ -1098,8 +1105,9 @@ def _classify_dead_worker_exit(
         # ``_account_crashes`` trips the breaker now instead of after ``failure_limit``.
         return _DeadWorker(
             kind, code,
-            f"pid {pid} exited on a terminal provider error (exit {code}): the provider rejected "
-            "this profile's credential or model — fix the configuration, then unblock.",
+            f"pid {pid} exited on a terminal configuration error (exit {code}): the provider rejected "
+            "this profile's credential or model, or the card's required skills are not installed "
+            "on it — fix the configuration, then unblock.",
             "crashed",
             {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "terminal_provider": True},
             terminal_provider=True,
@@ -1141,7 +1149,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
-        from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
+        from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_result, owner_reclaim_blocked
         for row in rows:
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
@@ -1160,8 +1168,11 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
 
             pid = int(row["worker_pid"])
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
-            exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
-            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
+            managed = managed_run_result(conn, row["id"], pid, row["claim_lock"])
+            dead = _classify_dead_worker(
+                pid, row["claim_lock"], None if managed is None else managed.get("exit_code"),
+                task_id=row["id"], board=board,
+                run_output=None if managed is None else str(managed.get("last_output") or ""))
             apply_attempt_note(conn, row["id"], pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
@@ -1648,6 +1659,47 @@ def has_spawnable_review(conn: sqlite3.Connection) -> bool:
     return _has_spawnable(conn, "review")
 
 
+def review_dispatch_self_enabled() -> bool:
+    """Whether the review lane spawns a card whose latest handoff kept its implementer
+    assigned (no reviewer named, or the implementer named). Default true; false holds such
+    cards in ``review`` for a human rather than having the implementer approve itself.
+    """
+    try:
+        from hermes_cli.config import load_config
+        return bool((load_config() or {}).get("kanban", {}).get("review_dispatch_self", True))
+    except Exception:
+        return True
+
+
+def _review_rows_without_self_review(
+    conn: sqlite3.Connection, review_rows: list[sqlite3.Row], result: DispatchResult, *, dry_run: bool,
+) -> list[sqlite3.Row]:
+    """``review_rows`` minus cards whose assignee is the implementer of their latest
+    ``review_requested`` handoff; each held card gets one ``review_held`` event (not one per tick)."""
+    kept = []
+    for row in review_rows:
+        event = _kb._latest_event(conn, row["id"], "review_requested")
+        implementer = _kb._json_dict(_kb._row_get(event, "payload")).get("implementer")
+        if not (implementer and implementer == row["assignee"]):
+            kept.append(row)
+            continue
+        result.review_held.append(row["id"])
+        if not dry_run:
+            _append_event_once(conn, row["id"], "review_held", {"reason": "self_review", "assignee": row["assignee"]})
+    return kept
+
+
+def _append_event_once(conn: sqlite3.Connection, task_id: str, kind: str, payload: dict) -> None:
+    """Append ``kind`` unless it is already the card's newest event with this payload: a standing
+    dispatch condition writes one row, and again only after something else happened on the card."""
+    with _kb.write_txn(conn):
+        last = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id = ? "
+            "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+        if last is None or last["kind"] != kind or last["payload"] != _kb._json_or_null(payload):
+            _kb._append_event(conn, task_id, kind, payload)
+
+
 def review_dispatch_enabled() -> bool:
     """Whether review tasks dispatch automatically. Default true (Hermes ships
     ``sdlc-review``); operators disable it for human-only review boards.
@@ -1912,13 +1964,7 @@ def _dispatch_lane_task(
         # else happened on the card since (reassign, comment) — not one row per tick forever,
         # and not one row per foreign home per tick on a shared board (#101015).
         if not dry_run:
-            with _kb.write_txn(conn):
-                last = conn.execute(
-                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
-                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
-                if (last is None or last["kind"] != "skipped_nonspawnable"
-                        or last["payload"] != _kb._json_or_null({"assignee": assignee})):
-                    _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
+            _append_event_once(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
         return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
@@ -2187,6 +2233,8 @@ def _dispatch_once_locked(
     # Review rows are enumerated up front so the budget split can see whether
     # review work exists at all.
     review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
+    if review_rows and not review_dispatch_self_enabled():
+        review_rows = _review_rows_without_self_review(conn, review_rows, result, dry_run=dry_run)
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved BEFORE the review reservation so the reservation can see which

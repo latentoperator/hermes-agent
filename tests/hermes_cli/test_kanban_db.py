@@ -416,7 +416,7 @@ def test_terminal_provider_exit_blocks_after_one_attempt_in_either_lane(kanban_h
         task = kb.get_task(conn, tid)
         assert task.status == "blocked"
         assert task.consecutive_failures == 1  # one spawn, not failure_limit / max_retries of them
-        assert "terminal provider error" in (task.last_failure_error or "")
+        assert "terminal configuration error" in (task.last_failure_error or "")
         gave_up = conn.execute(
             "SELECT payload FROM task_events WHERE task_id=? AND kind='gave_up'", (tid,),
         ).fetchone()

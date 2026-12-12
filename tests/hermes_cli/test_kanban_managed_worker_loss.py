@@ -203,6 +203,33 @@ def test_a_crash_whose_output_quotes_protocol_violation_is_not_one(board):
     assert kbd._protocol_violation_streak(board.conn, "t_quote") == 0
 
 
+def test_a_managed_worker_that_cannot_load_its_skills_blocks_once_with_its_own_reason(board):
+    """A review-lane worker on a profile without ``sdlc-review`` exits EX_CONFIG before any turn.
+
+    The card blocks on that one crash, and the booked reason is the run's own ``worker_result``
+    output, not the per-task log tail: that log spans attempts, and here it holds the previous
+    (implementation) run's final words, which used to be quoted as this run's last output.
+    """
+    run_id = board.running("t_skills", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="managed_worker_failed")
+    lock, interpreter = board.state("t_skills")["claim_lock"], _absent_pid(base=4_000_000)
+    board.event("t_skills", run_id, "worker_bound", {"pid": interpreter, "claim_lock": lock}, NOW - 110)
+    board.event("t_skills", run_id, "worker_result",
+                {"pid": interpreter, "claim_lock": lock, "exit_code": kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE,
+                 "last_output": "kanban_skills_unavailable: sdlc-review"}, NOW - 100)
+    board.conn.commit()
+    log = kb.worker_log_path("t_skills")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("Task moved to review with evidence.md attached.\n", encoding="utf-8")
+
+    board.tick(failure_limit=2)
+
+    row, run = board.state("t_skills"), board.run(run_id)
+    assert row["status"] == "blocked" and row["consecutive_failures"] == 1
+    assert "kanban_skills_unavailable: sdlc-review" in run["error"]
+    assert "Task moved to review" not in run["error"]
+
+
 # --- A2: an elapsed claim lock is never "still running" after one tick ---------------------
 
 @pytest.mark.parametrize("shape, error", [

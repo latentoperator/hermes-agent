@@ -422,6 +422,46 @@ def test_review_dispatch_gate_prevents_phantom_reviewer(
         assert tid in [s[0] for s in res_on.spawned]
 
 
+def test_review_dispatch_self_off_holds_only_implementer_reviews(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``kanban.review_dispatch_self: false`` (read from the profile's config.yaml) keeps a
+    card whose handoff left its implementer assigned, or named the implementer as reviewer,
+    in ``review`` with ONE ``review_held`` event across ticks, while a card handed to a
+    different reviewer still spawns. Turning the key back on dispatches the held card."""
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    config = kanban_home / "config.yaml"
+    config.write_text("kanban:\n  review_dispatch_self: false\n", encoding="utf-8")
+    spawned: list[str] = []
+
+    def spawn(task, workspace):
+        spawned.append(task.id)
+
+    with kbc.connect() as conn:
+        ids = {}
+        for name, reviewer in (("none", None), ("same", "worker"), ("other", "reviewer")):
+            ids[name] = kb.create_task(conn, title=name, assignee="worker")
+            claimed = kb.claim_task(conn, ids[name])
+            assert kb.request_review(conn, ids[name], summary="ready", reviewer=reviewer,
+                                     expected_run_id=claimed.current_run_id)
+        held = {ids["none"], ids["same"]}
+
+        for _ in range(2):
+            res = kbd.dispatch_once(conn, spawn_fn=spawn)
+            assert set(res.review_held) <= held
+        assert spawned == [ids["other"]]
+        for tid in held:
+            assert kb.get_task(conn, tid).status == "review"
+            assert [p for _, p in _events(conn, tid, kind="review_held")] == [
+                {"reason": "self_review", "assignee": "worker"}]
+
+        config.write_text("kanban:\n  review_dispatch_self: true\n", encoding="utf-8")
+        kbd.dispatch_once(conn, spawn_fn=spawn)
+    assert set(spawned) == {ids["other"], *held}
+
+
 def test_active_pr_guard_skipped_for_review_lane_but_defers_ready_lane(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

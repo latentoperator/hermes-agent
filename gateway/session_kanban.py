@@ -298,6 +298,12 @@ def _run_worker_turns(agent, frame, history):
             from hermes_cli import kanban_db as kb
             last_output = kb.redact_review_value(str(result.get('final_response') or ''))[-500:]
         return result
+    except KanbanSkillsUnavailable as exc:
+        # Exit EX_CONFIG so the dispatcher blocks the card after this one spawn, naming the
+        # missing skills, instead of spending ``failure_limit`` identical crashes on it.
+        from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+        code, last_output = KANBAN_TERMINAL_PROVIDER_EXIT_CODE, str(exc)
+        raise
     except Exception as exc:
         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
         raise
@@ -408,11 +414,19 @@ def _stored_conversation(agent):
     return [message.as_openai_message() for message in store.messages.read_conversation(agent.session_id)]
 
 
+class KanbanSkillsUnavailable(ValueError):
+    """None of the card's required skills load on this profile (the review lane's ``sdlc-review``
+    archived, say): a configuration fault every respawn would hit again."""
+
+    def __init__(self, missing):
+        super().__init__('kanban_skills_unavailable: ' + ', '.join(missing))
+
+
 def _run_task_turns(agent, frame, history, context):
     from agent.skill_commands import build_preloaded_skills_prompt
     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
     if missing and not loaded:
-        raise ValueError('kanban_skills_unavailable')
+        raise KanbanSkillsUnavailable(missing)
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
     result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 
