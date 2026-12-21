@@ -41,6 +41,9 @@ DEFAULT_JUDGE_TIMEOUT = 30.0
 DEFAULT_JUDGE_MAX_TOKENS = 4096
 # Cap how much of the last response we send to the judge.
 _JUDGE_RESPONSE_SNIPPET_CHARS = 4000
+# Kanban goals are whole card bodies, with acceptance criteria and limits at the end; at 2000 the
+# judge never saw them on about half of real cards and guessed (t_3fcacc3a).
+_JUDGE_GOAL_SNIPPET_CHARS = 12000
 # Consecutive judge *parse* failures (empty / non-JSON) before the loop auto-pauses and points at
 # the goal_judge config. API/transport errors do NOT count — those are tracked separately below.
 # Guards against small models that cannot follow the strict JSON contract burning the whole budget.
@@ -129,6 +132,11 @@ JUDGE_SYSTEM_PROMPT = (
     "DONE — the goal is fully satisfied:\n"
     "- The response explicitly confirms the goal was completed, OR\n"
     "- The response clearly shows the final deliverable was produced.\n"
+    "A limit is a ceiling, not a quota: 'at most 3', 'capped at 3' or "
+    "'round 1 of 3' never requires using up the rest. When a review passes "
+    "in an earlier round, the remaining rounds are not outstanding work. "
+    "Only a goal that explicitly asks for a number of rounds or repetitions "
+    "requires them.\n"
     "DONE requires the deliverable to actually exist. If the response only "
     "explains why the goal cannot be reached, the verdict is BLOCKED, not "
     "DONE.\n\n"
@@ -1021,7 +1029,7 @@ def judge_goal(
     # block as extra criteria so the judge sees a single source of truth.
     clean_subgoals = [s.strip() for s in (subgoals or []) if s and s.strip()]
     common = dict(
-        goal=_truncate(goal, 2000),
+        goal=_truncate(goal, _JUDGE_GOAL_SNIPPET_CHARS),
         response=_truncate(last_response, _JUDGE_RESPONSE_SNIPPET_CHARS),
         background_block=_render_background_block(background_processes)
         + (JUDGE_DELEGATIONS_BLOCK_TEMPLATE.format(count=active_delegations) if active_delegations > 0 else ""),

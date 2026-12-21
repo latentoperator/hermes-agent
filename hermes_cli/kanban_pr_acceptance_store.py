@@ -32,7 +32,12 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata):
     # The assignee profile's gh login owns the repo: acceptance must not run as
     # the ambient login of whichever process completes the card (#122689).
     assignee = conn.execute("SELECT assignee FROM tasks WHERE id=?", (task_id,)).fetchone()["assignee"]
-    return snapshot, collect_acceptance(contract, published_pr, assignee=assignee)
+    # Approval is the lane, not a claim in metadata: a card completed from ``review``, or by the
+    # run that was claimed from it. ``snapshot`` pins both until the terminal write.
+    from hermes_cli.kanban_db import _retry_status_for_run
+    reviewed = status == "review" or (
+        status == "running" and run_id is not None and _retry_status_for_run(conn, task_id, run_id) == "review")
+    return snapshot, collect_acceptance(contract, published_pr, assignee=assignee, reviewed=reviewed)
 
 
 def record_acceptance(conn, task_id, acceptance):

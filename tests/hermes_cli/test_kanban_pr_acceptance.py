@@ -19,10 +19,16 @@ def github(tmp_path, monkeypatch):
         def do_GET(self):
             state["requests"].append(self.path)
             sha = state["head"]
+            if "/rules/branches/" in self.path and state.get("rules_403"):
+                body = json.dumps({"message": state["rules_403"], "status": "403"}).encode()
+                self.send_response(403)
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path == "/graphql":
                 value = {"data": {"repository": {"pullRequest": {
                     "headRefOid": sha, "baseRefName": "main", "state": "OPEN",
-                    "baseRef": {"branchProtectionRule": {"requiredStatusChecks": [
+                    "baseRef": {"branchProtectionRule": None if state.get("unprotected") else {"requiredStatusChecks": [
                         {"context": "required", "app": {"databaseId": 1}}]}}}}}}
             elif "/rules/branches/" in self.path:
                 value = [[]]
@@ -36,12 +42,21 @@ def github(tmp_path, monkeypatch):
                 value = [{"total_count": 100 + len(runs), "check_runs": [
                     {**run, "id": 1000 + i, "name": "optional", "conclusion": "skipped"}
                     for i in range(100)]}, {"total_count": 100 + len(runs), "check_runs": runs}]
+                if "runs" in state:
+                    runs = [{"id": i, "name": n, "head_sha": sha, "app": {"id": 1}, "status": "completed",
+                             "conclusion": c} for i, (n, c) in enumerate(state["runs"])]
+                    value = [{"total_count": len(runs), "check_runs": runs}]
                 if state.get("race"):
                     state["race"]()
                 if state.get("head_change"):
                     state["head"] = "b" * 40
+            elif "/check-suites" in self.path:
+                suites = [{"id": i, "head_sha": sha, "app": {"slug": app}, "status": status,
+                           "conclusion": conclusion, "latest_check_runs_count": count}
+                          for i, (app, status, conclusion, count) in enumerate(state["suites"])]
+                value = [{"total_count": len(suites), "check_suites": suites}]
             elif "/statuses" in self.path:
-                value = [[]]
+                value = [state.get("statuses", [])]
             elif "/pulls/" in self.path:
                 value = {"head": {"sha": sha}, "base": {"ref": "main"}, "state": "open"}
             else:
@@ -60,9 +75,12 @@ def github(tmp_path, monkeypatch):
     shim = tmp_path / "bin"
     shim.mkdir()
     gh = shim / "gh"
-    gh.write_text(f"#!{sys.executable}\nimport sys,urllib.request\n"
+    # Like real gh: an HTTP error prints the body on stdout, the message on stderr, and exits 1.
+    gh.write_text(f"#!{sys.executable}\nimport json,sys,urllib.error,urllib.request\n"
                   f"u='http://127.0.0.1:{server.server_port}/'+sys.argv[2]\n"
-                  "print(urllib.request.urlopen(u).read().decode())\n")
+                  "try:\n    print(urllib.request.urlopen(u).read().decode())\n"
+                  "except urllib.error.HTTPError as e:\n    body = e.read().decode()\n    print(body)\n"
+                  "    sys.exit(f\"gh: {json.loads(body)['message']} (HTTP {e.code})\")\n")
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", str(shim) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
@@ -129,6 +147,71 @@ def test_acceptance_receipts_and_terminal_write_share_run_ownership(github):
             assert kb.get_task(conn, tid).status != "done"
             assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,)).fetchone()[0] == 0
             github.pop("race")
+
+
+# --- Repositories that declare no required checks (private repos on GitHub Free cannot) ---
+
+_PLAN_403 = "Upgrade to GitHub Pro or make this repository public to enable this feature."
+_GREEN = {"runs": [("tests", "success"), ("docs", "skipped")],
+          # Installed apps leave a queued, run-less suite on every commit; only Actions suites count.
+          "suites": [("claude", "queued", None, 0), ("github-actions", "completed", "success", 2)]}
+
+
+def _complete_from(conn, lane):
+    """Complete a PR card as the reviewer's run (``review``) or the implementer's (``ready``)."""
+    tid = kb.create_task(conn, title="Publish", completion_contract="acme/repo")
+    run = kb.claim_task(conn, tid)
+    if lane == "review":
+        assert kb.request_review(conn, tid, summary="ready", expected_run_id=run.current_run_id)
+        run = kb.claim_review_task(conn, tid)
+    ok = kb.complete_task(conn, tid, result="done", expected_run_id=run.current_run_id,
+                          metadata={"published_pr": "https://github.com/acme/repo/pull/7", "review_outcome": "approved"})
+    assert (kb.get_task(conn, tid).status == "done") is ok
+    receipt = json.loads(conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance' "
+                                      "ORDER BY id DESC", (tid,)).fetchone()[0])
+    assert receipt["ok"] is ok
+    return receipt
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("rules_403", [_PLAN_403, None])
+def test_repo_without_required_checks_needs_green_head_and_review_lane(github, rules_403):
+    github.update(_GREEN, unprotected=True, rules_403=rules_403)
+    with connect() as conn:
+        assert _complete_from(conn, "review")["classification"] == "success"
+        # A metadata claim of approval is not a review: only the lane proves one.
+        unreviewed = _complete_from(conn, "ready")
+        assert unreviewed["classification"] == "unreviewed"
+        assert "kanban_request_review" in unreviewed["recovery"]
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize(("fault", "classification"), [
+    ({"runs": [("tests", "success"), ("lint", "failure")]}, "failure"),
+    ({"runs": []}, "missing"),
+    ({"runs": [("docs", "skipped")]}, "missing"),
+    ({"runs": [], "suites": [("github-actions", "completed", "success", 0)]}, "missing"),
+    # Jobs behind ``needs:`` have no check run until the first job ends.
+    ({"suites": [("github-actions", "in_progress", None, 1)]}, "pending"),
+    # An invalid workflow file fails its suite without ever creating a job.
+    ({"suites": [("github-actions", "completed", "startup_failure", 0)]}, "infra"),
+    ({"statuses": [{"id": 1, "context": "deploy", "state": "success"},
+                   {"id": 2, "context": "deploy", "state": "failure"}]}, "failure"),
+])
+def test_every_check_counts_when_none_is_required(github, fault, classification):
+    github.update({**_GREEN, **fault}, unprotected=True, rules_403=_PLAN_403)
+    with connect() as conn:
+        assert _complete_from(conn, "review")["classification"] == classification
+
+
+@pytest.mark.platforms("linux")
+def test_plan_limited_rules_keep_classic_protection_and_real_403_stays_auth(github):
+    with connect() as conn:
+        github["rules_403"] = _PLAN_403  # Classic protection still names the required check.
+        assert _complete_from(conn, "ready")["policy"] == "required-checks"
+        github["rules_403"] = "Resource not accessible by personal access token"
+        denied = _complete_from(conn, "review")
+        assert denied["classification"] == "auth" and "HTTP 403" in denied["detail"]
 
 
 # --- #122689: acceptance must read the repo as the ASSIGNEE profile's gh login ---

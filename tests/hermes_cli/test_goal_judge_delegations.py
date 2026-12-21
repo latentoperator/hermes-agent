@@ -33,6 +33,21 @@ def test_judge_prompt_states_active_delegations_and_a_wait_branch_for_them():
     assert "Active delegations" not in str(seen["prompt"])
 
 
+def test_judge_sees_the_limits_at_the_end_of_a_long_card():
+    """A Kanban goal is the whole card. The judge once got only its first 2000 characters, missed
+    "rounds are capped at 3" and rejected a round-1 PASS because two rounds were "left"."""
+    seen = {}
+
+    def fake_call_llm(*a, **kw):
+        seen["prompt"] = kw.get("messages") or a
+        return _resp('{"verdict": "done", "reason": "ok"}')
+
+    card = "Ship it\n\n" + "context " * 500 + "\nReview rounds are capped at 3; only P1s block."
+    with patch("agent.auxiliary_client.call_llm", side_effect=fake_call_llm):
+        goals.judge_goal(card, "Review PASS in round 1 of 3.")
+    assert "Review rounds are capped at 3; only P1s block." in str(seen["prompt"])
+
+
 def test_count_active_delegations_is_scoped_to_the_spawning_session():
     from agent.subagents import background as ad
 

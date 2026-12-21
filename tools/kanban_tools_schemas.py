@@ -505,7 +505,9 @@ KANBAN_CREATE_SCHEMA = _schema(
         )), "default": False},
         "completion_contract": {**_prop("string", (
             "Declare at creation: local-only, OWNER/REPO for PR publication, or an exact GitHub PR URL. "
-            "PR tasks cannot complete until repository-required exact-head CI passes. On publication pass metadata.published_pr."
+            "PR tasks cannot complete until repository-required exact-head CI passes. If the repository declares "
+            "no required checks (e.g. private repos on GitHub Free), every exact-head check must be green and the "
+            "card must be completed from review; a repository with no CI needs local-only. On publication pass metadata.published_pr."
         )), "default": "local-only"},
         "goal_max_turns": _prop("integer", (
                 "Turn budget for goal_mode workers. Caps how many "

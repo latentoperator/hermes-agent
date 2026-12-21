@@ -40,6 +40,8 @@ def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
                                 text=True, encoding="utf-8", errors="replace", timeout=30,
                                 check=True, env=_gh_env(profile_home))
     except subprocess.CalledProcessError as exc:
+        if _PLAN_LIMIT.search(f"{exc.stderr or ''}\n{exc.stdout or ''}"):
+            raise _PlanUnavailableError(f"plan does not include {endpoint.split('?')[0]}") from None
         # 401/403/404 = the login cannot see this repository (wrong profile identity
         # or missing grant), not a transient API failure. Persist only the status
         # code + endpoint, never gh's stderr (credentials/host details).
@@ -59,6 +61,16 @@ class _GateAuthError(RuntimeError):
     """gh was refused at HTTP 401/403/404 (or GraphQL returned no repository):
     this profile's login cannot see the repo — an identity problem to fix, not
     an infrastructure blip to retry."""
+
+
+# GitHub's HTTP 403 body for a feature the repository's plan lacks (rulesets on a private
+# Free-plan repo). The same status as a denied login, so only the message tells them apart.
+_PLAN_LIMIT = re.compile(r"Upgrade to GitHub [\w ]+ or make this repository public to enable this feature", re.IGNORECASE)
+
+
+class _PlanUnavailableError(_GateAuthError):
+    """The login was accepted, but the repository's GitHub plan does not have this feature.
+    Only the rules read may treat it as "none configured"; elsewhere it stays a refusal."""
 
 
 # Every key gh can read a login from, github.com and GitHub Enterprise alike. All of them are
@@ -136,7 +148,9 @@ def _assignee_profile_home(assignee: str | None) -> str | None:
 
 
 def collect_acceptance(contract: str, published_pr: str | None,
-                       assignee: str | None = None) -> dict:
+                       assignee: str | None = None, *, reviewed: bool = False) -> dict:
+    """Exact-head evidence for *contract*. ``reviewed``: the completion comes from the card's
+    review lane; only consulted when the repository declares no required checks."""
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
                "pr_url": published_pr, "checks": [],
                "recovery": "Fix required failures, rerun infrastructure checks or wait, then retry completion. "
@@ -162,19 +176,9 @@ def collect_acceptance(contract: str, published_pr: str | None,
         receipt["head_sha"] = sha
         if not re.fullmatch(r"[0-9a-f]{40}", sha) or pr["state"] not in {"OPEN", "MERGED"}:
             raise ValueError("PR is closed or current head is unavailable")
-        protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
-        required = {(r["context"], (r.get("app") or {}).get("databaseId")) for r in protection.get("requiredStatusChecks", [])}
-        rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
-                     paginate=True, profile_home=profile_home)
-        for page in rules:
-            for rule in page:
-                if rule["type"] == "required_status_checks":
-                    required.update((r["context"], r.get("integration_id"))
-                                    for r in rule["parameters"]["required_status_checks"])
+        required = _required_checks(pr, repo, branch, profile_home)
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
-        if not required:
-            receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
-            return receipt
+        receipt["policy"] = "required-checks" if required else "all-checks-and-review"
         pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
                      paginate=True, profile_home=profile_home)
         runs = [run for page in pages for run in page["check_runs"]]
@@ -182,7 +186,8 @@ def collect_acceptance(contract: str, published_pr: str | None,
             raise ValueError("Incomplete check-run pagination")
         statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
                                                        paginate=True, profile_home=profile_home) for s in page]
-        outcomes = []
+        outcomes = [] if required else _all_check_outcomes(
+            receipt, repo, sha, runs, statuses, profile_home)
         for context, app_id in sorted(required, key=str):
             matching = [r for r in runs if r["name"] == context and
                         (app_id in (None, -1) or r["app"]["id"] == app_id)]
@@ -211,6 +216,8 @@ def collect_acceptance(contract: str, published_pr: str | None,
             receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
             return receipt
         receipt["classification"] = next((x for x in outcomes if x != "success"), "missing" if not outcomes else "success")
+        if not required and receipt["classification"] == "success" and not reviewed:
+            receipt.update(classification="unreviewed", detail=_UNREVIEWED_DETAIL, recovery=_UNREVIEWED_RECOVERY)
         receipt["ok"] = receipt["classification"] == "success"
         return receipt
     except _GateAuthError as exc:
@@ -223,6 +230,69 @@ def collect_acceptance(contract: str, published_pr: str | None,
         # Never persist gh stderr (credentials/host details); the failed phase is actionable.
         receipt.update(classification="infra", detail="GitHub acceptance evidence unavailable or incomplete; check gh authentication/API access and retry.")
         return receipt
+
+
+def _required_checks(pr: dict, repo: str, branch: str, profile_home: str | None) -> set[tuple[str, int | None]]:
+    """``(context, app id)`` pairs from classic branch protection plus active rulesets."""
+    protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
+    required = {(r["context"], (r.get("app") or {}).get("databaseId")) for r in protection.get("requiredStatusChecks", [])}
+    try:
+        rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
+                     paginate=True, profile_home=profile_home)
+    except _PlanUnavailableError:
+        return required  # A plan without rulesets cannot have any configured.
+    for page in rules:
+        for rule in page:
+            if rule["type"] == "required_status_checks":
+                required.update((r["context"], r.get("integration_id"))
+                                for r in rule["parameters"]["required_status_checks"])
+    return required
+
+
+_UNREVIEWED_DETAIL = ("This repository declares no required checks, so green exact-head CI also needs a "
+                      "reviewer PASS on this card.")
+_UNREVIEWED_RECOVERY = ("Hand this card over with kanban_request_review, even if a separate review card depends on "
+                        "it; the reviewer's kanban_complete records the PASS. An operator can complete it from "
+                        "the review column.")
+
+
+def _all_check_outcomes(receipt: dict, repo: str, sha: str, runs: list, statuses: list,
+                        profile_home: str | None) -> list[str]:
+    """No declared policy names the checks that matter, so every check on the head must be green.
+
+    Skipped/neutral runs do not count against the head (conditional jobs), but at least one real
+    success is needed. An Actions suite that is still going, or that failed before creating a job,
+    has no check run to show for it, so suites can veto (never satisfy) acceptance. Other apps'
+    suites are ignored: installed apps leave a permanently queued suite with no runs on every commit.
+    """
+    latest = {}
+    for status in sorted(statuses, key=lambda s: s["id"]):
+        latest[status["context"]] = status
+    pages = _api(f"repos/{repo}/commits/{sha}/check-suites?per_page=100", paginate=True,
+                 profile_home=profile_home)
+    suites = [suite for page in pages for suite in page["check_suites"]]
+    if len({s["id"] for s in suites}) != pages[0]["total_count"]:
+        raise ValueError("Incomplete check-suite pagination")
+    observed = [(r["name"], r, r.get("conclusion"), True) for r in runs]
+    observed += [(context, s, s["state"], False) for context, s in latest.items()]
+    observed += [("GitHub Actions workflow", s, s.get("conclusion"), True) for s in suites
+                 if (s.get("app") or {}).get("slug") == "github-actions"
+                 and (s["status"] != "completed" or (not s["latest_check_runs_count"]
+                                                     and s.get("conclusion") != "success"))]
+    outcomes = []
+    for name, check, outcome, is_run in observed:
+        classification = _classify(check, sha, outcome, is_run)
+        if classification == "infra" and is_run and outcome in {"skipped", "neutral"}:
+            classification = "skipped"
+        else:
+            outcomes.append(classification)
+        receipt["checks"].append({"name": name, "id": check["id"],
+            "url": check.get("html_url") or check.get("target_url"), "head_sha": sha,
+            "classification": classification, "conclusion": outcome})
+    if not outcomes:
+        receipt["detail"] = ("No required checks are configured and no check succeeded on the PR head. "
+                             "Add CI, or use a local-only contract for work without CI.")
+    return outcomes
 
 
 def _record_unverifiable_status(receipt: dict, status: dict, sha: str, app_id: int) -> str:

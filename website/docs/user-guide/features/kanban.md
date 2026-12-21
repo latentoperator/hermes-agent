@@ -62,8 +62,22 @@ required contexts, paginates exact-head check runs and legacy statuses, then
 re-reads the PR head/base. Optional failed/skipped telemetry does not veto accepted
 required checks. Missing, pending, failed, cancelled, timed-out, stale, skipped or
 neutral **required** evidence cannot complete the card. Neither can zero-run
-acceptance, unreadable policy or GitHub API failures. A repository without required
-checks needs a local-only contract. `gh` must be authenticated with read access to
+acceptance, unreadable policy or GitHub API failures.
+
+A repository can have no required checks, and a private repository on GitHub Free
+cannot declare any: its rules API answers `403 Upgrade to GitHub Pro or make this
+repository public`, which the gate reads as "no rules configured", not as a login
+problem. There, acceptance needs both of these:
+
+- **Every check on the exact head is green.** All check runs and commit statuses
+  count, and GitHub Actions must have finished. Skipped and neutral runs are
+  ignored, but at least one check must have succeeded. A repository with no CI
+  still needs a local-only contract.
+- **A reviewer PASS on the card.** The completion must come from the review lane:
+  the reviewer's run after `kanban_request_review`, or an operator completing the
+  card from the review column. Otherwise the receipt says `unreviewed`.
+
+`gh` must be authenticated with read access to
 the repository's checks and rules; no remote writes are performed by this gate.
 Acceptance reads run as the **assignee agent's** `gh` login — its `GH_TOKEN` /
 `GH_CONFIG_DIR` from the agent's own `.env`, never the ambient login of the
