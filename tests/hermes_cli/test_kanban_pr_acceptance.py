@@ -238,6 +238,42 @@ def test_ci_moving_between_the_run_read_and_the_suite_read_is_refused(github, la
         assert "retry" in receipt["recovery"]
 
 
+def _one_build(app, conclusion):
+    """A head with one ``build`` run from *app*, next to an installed app's idle suite."""
+    return {"runs": [("build", conclusion)],
+            "suites": [("claude", "queued", None, 0), (app, "completed", conclusion, 1)]}
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("app", ["ci-app", "github-actions"])
+@pytest.mark.parametrize(("after_read", "conclusion", "classification"), [
+    (1, "failure", "failure"),
+    (1, "cancelled", "infra"),
+    (2, "failure", {"ci-app": "stale", "github-actions": "failure"}),
+])
+def test_checks_that_were_never_green_together_are_refused(github, app, after_read, conclusion, classification):
+    """The build fails in place (same run, same count) and only then does deploy turn green, so each
+    was green when it was read but the head never was."""
+    def build_fails_then_deploy_succeeds():
+        if sum("/check-runs" in path for path in github["requests"]) == after_read:
+            github.update(_one_build(app, conclusion))
+            github["statuses"] = [*github["statuses"], {"id": 102, "context": "deploy", "state": "success"}]
+
+    github.update(_one_build(app, "success"), unprotected=True, rules_403=_PLAN_403,
+                  statuses=[{"id": 101, "context": "deploy", "state": "pending"}])
+    with connect() as conn:
+        assert _complete_from(conn, "review")["classification"] == "pending"
+        github.update(requests=[], race=build_fails_then_deploy_succeeds)
+        receipt = _complete_from(conn, "review")
+        expected = classification if isinstance(classification, str) else classification[app]
+        assert receipt["classification"] == expected and "retry" in receipt["recovery"]
+        github.pop("race")
+        # A fresh read of the same head still fails; the same head accepts once everything is green.
+        assert _complete_from(conn, "review")["classification"] == ("infra" if conclusion == "cancelled" else "failure")
+        github.update(_one_build(app, "success"))
+        assert _complete_from(conn, "review")["classification"] == "success"
+
+
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("conclusion", ["skipped", "neutral"])
 def test_skipped_workflow_with_jobs_does_not_veto_a_green_head(github, conclusion):

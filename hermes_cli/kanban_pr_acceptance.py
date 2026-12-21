@@ -183,13 +183,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
         required = _required_checks(pr, repo, branch, profile_home)
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
         receipt["policy"] = "required-checks" if required else "all-checks-and-review"
-        pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
-                     paginate=True, profile_home=profile_home)
-        runs = [run for page in pages for run in page["check_runs"]]
-        if len({r["id"] for r in runs}) != pages[0]["total_count"]:
-            raise ValueError("Incomplete check-run pagination")
-        statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
-                                                       paginate=True, profile_home=profile_home) for s in page]
+        runs, statuses = _head_checks(repo, sha, profile_home)
         outcomes = [] if required else _all_check_outcomes(
             receipt, repo, sha, runs, statuses, profile_home)
         for context, app_id in sorted(required, key=str):
@@ -253,6 +247,37 @@ def _required_checks(pr: dict, repo: str, branch: str, profile_home: str | None)
     return required
 
 
+def _head_checks(repo: str, sha: str, profile_home: str | None) -> tuple[list, list]:
+    """The head's latest check runs, then its commit statuses (every one posted, not only the latest)."""
+    pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
+                 paginate=True, profile_home=profile_home)
+    runs = [run for page in pages for run in page["check_runs"]]
+    if len({r["id"] for r in runs}) != pages[0]["total_count"]:
+        raise ValueError("Incomplete check-run pagination")
+    statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
+                                                   paginate=True, profile_home=profile_home) for s in page]
+    return runs, statuses
+
+
+def _head_suites(repo: str, sha: str, profile_home: str | None) -> list:
+    pages = _api(f"repos/{repo}/commits/{sha}/check-suites?per_page=100", paginate=True,
+                 profile_home=profile_home)
+    suites = [suite for page in pages for suite in page["check_suites"]]
+    if len({s["id"] for s in suites}) != pages[0]["total_count"]:
+        raise ValueError("Incomplete check-suite pagination")
+    return suites
+
+
+def _fingerprint(runs: list, statuses: list, suites: list) -> tuple[set, set, set]:
+    """What must not move between two passes. A run or suite is updated in place, so its id is not
+    enough; a status is immutable, and a new one gets a new id."""
+    return ({(r["id"], r["status"], r.get("conclusion"), r.get("started_at"), r.get("completed_at"),
+              (r.get("check_suite") or {}).get("id")) for r in runs},
+            {s["id"] for s in statuses},
+            {(s["id"], s["status"], s.get("conclusion"), s.get("updated_at"), s["latest_check_runs_count"])
+             for s in suites})
+
+
 _UNREVIEWED_DETAIL = ("This repository declares no required checks, so green exact-head CI also needs a "
                       "reviewer PASS on this card.")
 _UNREVIEWED_RECOVERY = ("Hand this card over with kanban_request_review, even if a separate review card depends on "
@@ -265,20 +290,21 @@ def _all_check_outcomes(receipt: dict, repo: str, sha: str, runs: list, statuses
     """No declared policy names the checks that matter, so every check on the head must be green.
 
     Skipped/neutral runs do not count against the head (conditional jobs), but at least one real
-    success is needed. Suites are read after the runs and can veto (never satisfy) acceptance: an
-    Actions suite that is still going or did not succeed counts even when its jobs were read as green,
-    because a job can start and fail between the two reads. For the same reason every suite must hold
-    as many runs as were read for it. Other apps' suite conclusions are ignored: installed apps leave a
+    success is needed. Suites can veto (never satisfy) acceptance: an Actions suite that is still going
+    or did not succeed counts even when its jobs were read as green, and every suite must hold as many
+    runs as were read for it. Other apps' suite conclusions are ignored: installed apps leave a
     permanently queued suite with no runs on every commit.
+
+    GitHub has no atomic read of all three, so checks that were never green together can each be read
+    while green. Everything is therefore read twice, in the same order, and the second pass is judged;
+    success also needs both passes to match, which means it all held at the second read of the runs.
     """
+    first = _fingerprint(runs, statuses, _head_suites(repo, sha, profile_home))
+    runs, statuses = _head_checks(repo, sha, profile_home)
+    suites = _head_suites(repo, sha, profile_home)
     latest = {}
     for status in sorted(statuses, key=lambda s: s["id"]):
         latest[status["context"]] = status
-    pages = _api(f"repos/{repo}/commits/{sha}/check-suites?per_page=100", paginate=True,
-                 profile_home=profile_home)
-    suites = [suite for page in pages for suite in page["check_suites"]]
-    if len({s["id"] for s in suites}) != pages[0]["total_count"]:
-        raise ValueError("Incomplete check-suite pagination")
     observed = [(r["name"], r, r.get("conclusion"), True) for r in runs]
     observed += [(context, s, s["state"], False) for context, s in latest.items()]
     observed += [("GitHub Actions workflow", s, s.get("conclusion"), True) for s in suites
@@ -296,7 +322,8 @@ def _all_check_outcomes(receipt: dict, repo: str, sha: str, runs: list, statuses
             "classification": classification, "conclusion": outcome})
     read = Counter((r.get("check_suite") or {}).get("id") for r in runs)
     if (all(outcome == "success" for outcome in outcomes)
-            and any(s["latest_check_runs_count"] != read[s["id"]] for s in suites)):
+            and (first != _fingerprint(runs, statuses, suites)
+                 or any(s["latest_check_runs_count"] != read[s["id"]] for s in suites))):
         outcomes.append("stale")
         receipt["detail"] = "CI checks changed while collecting evidence; retry."
     elif not outcomes:
