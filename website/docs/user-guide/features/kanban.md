@@ -70,9 +70,10 @@ repository public`, which the gate reads as "no rules configured", not as a logi
 problem. There, acceptance needs both of these:
 
 - **Every check on the exact head is green.** All check runs and commit statuses
-  count, and GitHub Actions must have finished. Skipped and neutral runs are
-  ignored, but at least one check must have succeeded. A repository with no CI
-  still needs a local-only contract.
+  count, and every GitHub Actions workflow must have finished without failing.
+  Skipped and neutral runs are ignored, but at least one check must have
+  succeeded. If a job appears while the gate is reading, the receipt says `stale`;
+  retry. A repository with no CI still needs a local-only contract.
 - **A reviewer PASS on the card.** The completion must come from the review lane:
   the reviewer's run after `kanban_request_review`, or an operator completing the
   card from the review column. Otherwise the receipt says `unreviewed`.

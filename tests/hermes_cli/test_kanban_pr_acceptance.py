@@ -20,8 +20,10 @@ def github(tmp_path, monkeypatch):
             state["requests"].append(self.path)
             sha = state["head"]
             if "/rules/branches/" in self.path and state.get("rules_403"):
-                body = json.dumps({"message": state["rules_403"], "status": "403"}).encode()
-                self.send_response(403)
+                code = state.get("rules_status", 403)
+                body = json.dumps({"message": state["rules_403"], "status": str(code),
+                                   **state.get("rules_extra", {})}).encode()
+                self.send_response(code)
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -44,7 +46,8 @@ def github(tmp_path, monkeypatch):
                     for i in range(100)]}, {"total_count": 100 + len(runs), "check_runs": runs}]
                 if "runs" in state:
                     runs = [{"id": i, "name": n, "head_sha": sha, "app": {"id": 1}, "status": "completed",
-                             "conclusion": c} for i, (n, c) in enumerate(state["runs"])]
+                             "conclusion": c, "check_suite": {"id": _ACTIONS_SUITE}}
+                            for i, (n, c) in enumerate(state["runs"])]
                     value = [{"total_count": len(runs), "check_runs": runs}]
                 if state.get("race"):
                     state["race"]()
@@ -152,9 +155,15 @@ def test_acceptance_receipts_and_terminal_write_share_run_ownership(github):
 # --- Repositories that declare no required checks (private repos on GitHub Free cannot) ---
 
 _PLAN_403 = "Upgrade to GitHub Pro or make this repository public to enable this feature."
-_GREEN = {"runs": [("tests", "success"), ("docs", "skipped")],
-          # Installed apps leave a queued, run-less suite on every commit; only Actions suites count.
-          "suites": [("claude", "queued", None, 0), ("github-actions", "completed", "success", 2)]}
+_ACTIONS_SUITE = 1  # A suite's id is its position in ``suites``; the fixture's runs belong to this one.
+
+
+def _actions(status, conclusion, count):
+    """Suites on a head: installed apps leave a queued, run-less one on every commit."""
+    return [("claude", "queued", None, 0), ("github-actions", status, conclusion, count)]
+
+
+_GREEN = {"runs": [("tests", "success"), ("docs", "skipped")], "suites": _actions("completed", "success", 2)}
 
 
 def _complete_from(conn, lane):
@@ -188,13 +197,13 @@ def test_repo_without_required_checks_needs_green_head_and_review_lane(github, r
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize(("fault", "classification"), [
     ({"runs": [("tests", "success"), ("lint", "failure")]}, "failure"),
-    ({"runs": []}, "missing"),
-    ({"runs": [("docs", "skipped")]}, "missing"),
-    ({"runs": [], "suites": [("github-actions", "completed", "success", 0)]}, "missing"),
+    ({"runs": [], "suites": [("claude", "queued", None, 0)]}, "missing"),
+    ({"runs": [("docs", "skipped")], "suites": _actions("completed", "skipped", 1)}, "missing"),
+    ({"runs": [], "suites": _actions("completed", "success", 0)}, "missing"),
     # Jobs behind ``needs:`` have no check run until the first job ends.
-    ({"suites": [("github-actions", "in_progress", None, 1)]}, "pending"),
+    ({"suites": _actions("in_progress", None, 2)}, "pending"),
     # An invalid workflow file fails its suite without ever creating a job.
-    ({"suites": [("github-actions", "completed", "startup_failure", 0)]}, "infra"),
+    ({"suites": _actions("completed", "success", 2) + [("github-actions", "completed", "startup_failure", 0)]}, "infra"),
     ({"statuses": [{"id": 1, "context": "deploy", "state": "success"},
                    {"id": 2, "context": "deploy", "state": "failure"}]}, "failure"),
 ])
@@ -205,6 +214,41 @@ def test_every_check_counts_when_none_is_required(github, fault, classification)
 
 
 @pytest.mark.platforms("linux")
+@pytest.mark.parametrize(("late_run", "late_suites", "classification"), [
+    (("deploy", "failure"), _actions("completed", "failure", 2), "failure"),
+    (("deploy", "timed_out"), _actions("completed", "timed_out", 2), "infra"),
+    # Same job count: a rerun of the job that was read as green has failed since.
+    (None, _actions("completed", "failure", 1), "failure"),
+    # Nothing failed, but a job nobody read exists: collect again rather than guess.
+    (("deploy", "success"), _actions("completed", "success", 2), "stale"),
+    # Another app's first run lands late; its suite conclusion alone is never consulted.
+    (None, [("claude", "completed", "failure", 1), ("github-actions", "completed", "success", 1)], "stale"),
+])
+def test_ci_moving_between_the_run_read_and_the_suite_read_is_refused(github, late_run, late_suites, classification):
+    """Runs are read first, so a job that starts and ends before the suite read is only visible there."""
+    def job_finishes():
+        github["runs"] = [("build", "success")] + ([late_run] if late_run else [])
+        github["suites"] = late_suites
+
+    github.update(unprotected=True, rules_403=_PLAN_403, runs=[("build", "success")],
+                  suites=_actions("in_progress", None, 1), race=job_finishes)
+    with connect() as conn:
+        receipt = _complete_from(conn, "review")
+        assert receipt["classification"] == classification
+        assert "retry" in receipt["recovery"]
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("conclusion", ["skipped", "neutral"])
+def test_skipped_workflow_with_jobs_does_not_veto_a_green_head(github, conclusion):
+    github.update(_GREEN, unprotected=True, rules_403=_PLAN_403)
+    # A workflow whose jobs were all skipped: same head, its own suite, jobs already in the run list.
+    github["suites"] = _actions("completed", conclusion, 2)
+    with connect() as conn:
+        assert _complete_from(conn, "review")["classification"] == "success"
+
+
+@pytest.mark.platforms("linux")
 def test_plan_limited_rules_keep_classic_protection_and_real_403_stays_auth(github):
     with connect() as conn:
         github["rules_403"] = _PLAN_403  # Classic protection still names the required check.
@@ -212,6 +256,27 @@ def test_plan_limited_rules_keep_classic_protection_and_real_403_stays_auth(gith
         github["rules_403"] = "Resource not accessible by personal access token"
         denied = _complete_from(conn, "review")
         assert denied["classification"] == "auth" and "HTTP 403" in denied["detail"]
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("unprotected", [True, False])
+@pytest.mark.parametrize(("status", "message", "extra"), [
+    (401, _PLAN_403, {}),
+    (404, _PLAN_403, {}),
+    (403, "Resource not accessible by personal access token", {"hint": _PLAN_403}),
+    (403, "Resource not accessible by personal access token", {"errors": [{"message": _PLAN_403}]}),
+    (403, f"Access denied. {_PLAN_403}", {}),
+    (403, f"{_PLAN_403} Access denied.", {}),
+    (401, f"{_PLAN_403} (HTTP 403)", {}),
+    (401, f"{_PLAN_403} (HTTP 403)\nAccess denied.", {}),
+])
+def test_only_the_plan_message_on_a_rules_403_means_no_rules(github, unprotected, status, message, extra):
+    """Plan wording anywhere else is still a refused read, with or without classic protection."""
+    github.update(_GREEN, runs=[("required", "success"), ("docs", "skipped")], unprotected=unprotected,
+                  rules_403=message, rules_status=status, rules_extra=extra)
+    with connect() as conn:
+        receipt = _complete_from(conn, "review")
+        assert receipt["classification"] == "auth" and "HTTP 40" in receipt["detail"]
 
 
 # --- #122689: acceptance must read the repo as the ASSIGNEE profile's gh login ---

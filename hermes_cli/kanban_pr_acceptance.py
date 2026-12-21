@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections import Counter
 from pathlib import Path
 from urllib.parse import quote
 
@@ -40,7 +41,7 @@ def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
                                 text=True, encoding="utf-8", errors="replace", timeout=30,
                                 check=True, env=_gh_env(profile_home))
     except subprocess.CalledProcessError as exc:
-        if _PLAN_LIMIT.search(f"{exc.stderr or ''}\n{exc.stdout or ''}"):
+        if _PLAN_LIMIT.fullmatch((exc.stderr or "").strip()):
             raise _PlanUnavailableError(f"plan does not include {endpoint.split('?')[0]}") from None
         # 401/403/404 = the login cannot see this repository (wrong profile identity
         # or missing grant), not a transient API failure. Persist only the status
@@ -63,9 +64,12 @@ class _GateAuthError(RuntimeError):
     an infrastructure blip to retry."""
 
 
-# GitHub's HTTP 403 body for a feature the repository's plan lacks (rulesets on a private
-# Free-plan repo). The same status as a denied login, so only the message tells them apart.
-_PLAN_LIMIT = re.compile(r"Upgrade to GitHub [\w ]+ or make this repository public to enable this feature", re.IGNORECASE)
+# GitHub's HTTP 403 for a feature the repository's plan lacks (rulesets on a private Free-plan
+# repo). The same status as a denied login, so only the message tells them apart. gh prints
+# ``gh: <body.message> (HTTP <status>)``; matching all of that, not the body, pins both, so the
+# phrase under another status, in another field or inside a longer message stays a refusal.
+_PLAN_LIMIT = re.compile(r"gh: Upgrade to GitHub (?:Pro|Team|Enterprise) or make this repository public "
+                         r"to enable this feature\. \(HTTP 403\)")
 
 
 class _PlanUnavailableError(_GateAuthError):
@@ -261,9 +265,11 @@ def _all_check_outcomes(receipt: dict, repo: str, sha: str, runs: list, statuses
     """No declared policy names the checks that matter, so every check on the head must be green.
 
     Skipped/neutral runs do not count against the head (conditional jobs), but at least one real
-    success is needed. An Actions suite that is still going, or that failed before creating a job,
-    has no check run to show for it, so suites can veto (never satisfy) acceptance. Other apps'
-    suites are ignored: installed apps leave a permanently queued suite with no runs on every commit.
+    success is needed. Suites are read after the runs and can veto (never satisfy) acceptance: an
+    Actions suite that is still going or did not succeed counts even when its jobs were read as green,
+    because a job can start and fail between the two reads. For the same reason every suite must hold
+    as many runs as were read for it. Other apps' suite conclusions are ignored: installed apps leave a
+    permanently queued suite with no runs on every commit.
     """
     latest = {}
     for status in sorted(statuses, key=lambda s: s["id"]):
@@ -277,8 +283,7 @@ def _all_check_outcomes(receipt: dict, repo: str, sha: str, runs: list, statuses
     observed += [(context, s, s["state"], False) for context, s in latest.items()]
     observed += [("GitHub Actions workflow", s, s.get("conclusion"), True) for s in suites
                  if (s.get("app") or {}).get("slug") == "github-actions"
-                 and (s["status"] != "completed" or (not s["latest_check_runs_count"]
-                                                     and s.get("conclusion") != "success"))]
+                 and (s["status"] != "completed" or s.get("conclusion") != "success")]
     outcomes = []
     for name, check, outcome, is_run in observed:
         classification = _classify(check, sha, outcome, is_run)
@@ -289,7 +294,12 @@ def _all_check_outcomes(receipt: dict, repo: str, sha: str, runs: list, statuses
         receipt["checks"].append({"name": name, "id": check["id"],
             "url": check.get("html_url") or check.get("target_url"), "head_sha": sha,
             "classification": classification, "conclusion": outcome})
-    if not outcomes:
+    read = Counter((r.get("check_suite") or {}).get("id") for r in runs)
+    if (all(outcome == "success" for outcome in outcomes)
+            and any(s["latest_check_runs_count"] != read[s["id"]] for s in suites)):
+        outcomes.append("stale")
+        receipt["detail"] = "CI checks changed while collecting evidence; retry."
+    elif not outcomes:
         receipt["detail"] = ("No required checks are configured and no check succeeded on the PR head. "
                              "Add CI, or use a local-only contract for work without CI.")
     return outcomes
