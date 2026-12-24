@@ -358,7 +358,7 @@ async def test_roster_never_resolves_secrets(served, client, monkeypatch):
 
     calls = []
     monkeypatch.setattr(env_loader, "_hydrate_profile_secret_sources",
-                        lambda home: calls.append(("hydrate", Path(home).name)) or {})
+                        lambda home, home_key: calls.append(("hydrate", Path(home).name)) or {})
     real_owner = launch_profile_policy.owner_secret_scope
 
     def owner(home):

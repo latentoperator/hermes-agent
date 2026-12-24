@@ -105,6 +105,12 @@ def test_environment_endpoints_do_not_override_a_named_provider(plugin_config, m
         with pytest.raises(AuthError) as exc:
             rp.resolve_runtime_provider(target_model=_MODEL, **kwargs)
         assert (exc.value.provider, exc.value.code) == (_PROVIDER, "missing_credentials")
+    if env.get("CUSTOM_BASE_URL") == "https://proxy.invalid/v1" and "PROXY_API_KEY" not in env:
+        # The backup itself resolves to an endpoint with no key, so the walk skips it and the primary's error stands.
+        with pytest.raises(AuthError) as exc:
+            rp.resolve_runtime_with_fallback(plugin_config, target_model=_MODEL)
+        assert exc.value.provider == _PROVIDER
+        return
     _runtime, entry = rp.resolve_runtime_with_fallback(plugin_config, target_model=_MODEL)
     assert entry == _BACKUP
 
